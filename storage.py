@@ -40,6 +40,7 @@ class State:
         self.stats = dict(DEFAULT_STATS)
         self.tg_to_dc = {}
         self.dc_to_tg = {}
+        self.outbox = []
         self.dirty = False
         self.load()
 
@@ -59,6 +60,9 @@ class State:
         for field in ("stats", "tg_to_dc", "dc_to_tg"):
             if not isinstance(data.get(field, {}), dict):
                 raise ValueError(f"Некорректное поле {field}")
+        self.outbox = data.get("outbox", [])
+        if not isinstance(self.outbox, list):
+            raise ValueError("Повреждена очередь")
         self.banned |= {int(x) for x in data.get("banned", [])}
         if "ignore_words" in data:
             self.ignore_words = list(data["ignore_words"])
@@ -69,6 +73,7 @@ class State:
 
     def _snapshot(self):
         return {
+            "outbox": self.outbox,
             "banned": sorted(self.banned),
             "ignore_words": self.ignore_words,
             "paused": self.paused,

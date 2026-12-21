@@ -103,6 +103,9 @@ class Config:
     state_file: str = "bot_state.json"
     port: int = 8080
     storage_backend: str = "auto"
+    backup_hours: int = 24
+    backup_keep: int = 7
+    log_file: str = ""
 
     @property
     def discord_channels(self):
@@ -133,7 +136,15 @@ def load_config():
     # если указаны — только из них (как и раньше). ALLOW_PRIVATE меняет поведение.
     allow_private = _bool("ALLOW_PRIVATE", not (allowed_chats or routes))
 
+    hours = _int("BACKUP_HOURS", 24)
+    keep = _int("BACKUP_KEEP", 7)
+    if hours < 0 or keep < 1:
+        raise ConfigError("Нужно BACKUP_HOURS >= 0 и BACKUP_KEEP >= 1")
+
     return Config(
+        backup_hours=hours,
+        backup_keep=keep,
+        log_file=_raw("LOG_FILE"),
         telegram_token=telegram_token,
         discord_token=discord_token,
         discord_channel_id=channel_id,

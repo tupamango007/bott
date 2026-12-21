@@ -1,16 +1,45 @@
 """Последовательная обработка пересылок в одном цикле asyncio."""
 import asyncio
 import logging
+import uuid
+
+import aiohttp
+import discord
+from telegram.error import BadRequest, NetworkError, RetryAfter
 
 log = logging.getLogger("bridge.delivery")
 
 
+def retry_delay(error, attempt):
+    if isinstance(error, RetryAfter):
+        delay = error.retry_after
+        return delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
+    if isinstance(error, discord.RateLimited):
+        return error.retry_after
+    if isinstance(error, discord.HTTPException):
+        if error.status == 429:
+            try:
+                return float(error.response.headers["Retry-After"])
+            except (KeyError, ValueError, TypeError):
+                return 2 ** attempt
+        if error.status < 500:
+            return None
+    elif isinstance(error, BadRequest) or not isinstance(
+        error, (NetworkError, ConnectionError, asyncio.TimeoutError,
+                aiohttp.ClientConnectionError, aiohttp.ClientPayloadError)
+    ):
+        return None
+    return 2 ** attempt
+
+
 class DeliveryQueue:
-    def __init__(self, state, capacity=100):
+    def __init__(self, state, capacity=100, on_failure=None):
+        self.on_failure = on_failure
         self.state = state
         self.jobs = asyncio.Queue(maxsize=capacity)
         self.pending = set()
         self.closed = False
+        self.active = None
         self.space = asyncio.Condition()
 
     def duplicate(self, key):
@@ -20,7 +49,32 @@ class DeliveryQueue:
             return self.state.get_dc(*key[1:]) is not None
         return self.state.get_tg(key[1]) is not None
 
-    async def submit(self, keys, handler, payload):
+    def restore(self, handler):
+        for record in self.state.outbox:
+            keys = [tuple(k) for k in record["keys"]]
+            self.pending.update(keys)
+            self.jobs.put_nowait((keys, handler, record, record))
+        if self.state.outbox:
+            log.info("Восстановлено заданий: %d", len(self.state.outbox))
+
+    @property
+    def progress(self):
+        return self.active["progress"] if self.active else 0
+
+    async def ensure_saved(self):
+        # Не начинаем следующую отправку при отказе диска.
+        while self.state.path and self.state.dirty:
+            self.state.save()
+            if self.state.dirty:
+                await asyncio.sleep(2)
+
+    async def checkpoint(self, progress):
+        if self.active:
+            self.active["progress"] = progress
+            self.state.dirty = True
+            await self.ensure_saved()
+
+    async def submit(self, keys, handler, payload, *, record=None):
         if any(self.duplicate(key) for key in keys):
             self.state.inc("duplicates")
             return
@@ -28,30 +82,72 @@ class DeliveryQueue:
         queued = False
         try:
             async with self.space:
-                await self.space.wait_for(lambda: self.closed or not self.jobs.full())
+                await self.space.wait_for(lambda: self.closed or (
+                    not self.jobs.full() and len(self.state.outbox) < self.jobs.maxsize
+                ))
                 if self.closed:
                     log.warning("Остановка очереди, задание не принято")
                     return
-                self.jobs.put_nowait((keys, handler, payload))
+                if record is not None:
+                    record.update(keys=keys, progress=0, id=uuid.uuid4().hex)
+                    self.state.outbox.append(record)
+                    self.state.save()
+                    log.info("queued id=%s kind=%s depth=%d", record["id"],
+                             record["kind"], len(self.state.outbox))
+                self.jobs.put_nowait((keys, handler, payload, record))
                 queued = True
         finally:
             if not queued:
                 self.pending.difference_update(keys)
 
+    async def execute(self, handler, payload):
+        job_id = self.active["id"] if self.active else "-"
+        for attempt in range(4):
+            while self.state.paused:
+                await asyncio.sleep(0.5)
+            try:
+                await handler(payload)
+            except Exception as exc:
+                delay = retry_delay(exc, attempt)
+                if delay is None or attempt == 3:
+                    self.state.inc("errors")
+                    log.error("failed id=%s attempt=%d error=%s progress=%d",
+                              job_id, attempt + 1, type(exc).__name__, self.progress)
+                    if self.on_failure:
+                        try:
+                            await self.on_failure(self.active, payload, type(exc).__name__)
+                        except Exception as notification_error:
+                            log.warning("notification failed id=%s error=%s", job_id,
+                                        type(notification_error).__name__)
+                    return
+                self.state.inc("retries")
+                log.warning("retry id=%s attempt=%d error=%s delay=%.2f",
+                            job_id, attempt + 1, type(exc).__name__, delay)
+                await asyncio.sleep(delay)
+            else:
+                log.info("completed id=%s attempts=%d", job_id, attempt + 1)
+                return
+
     async def run(self):
         try:
             while True:
-                keys, handler, payload = await self.jobs.get()
+                keys, handler, payload, self.active = await self.jobs.get()
                 try:
                     async with self.space:
                         self.space.notify_all()
-                    await handler(payload)
-                except Exception:
-                    self.state.inc("errors")
-                    log.exception("Ошибка пересылки (%s)", handler.__name__)
+                    if self.active:
+                        await self.ensure_saved()
+                    await self.execute(handler, payload)
+                    if self.active:
+                        self.state.outbox.remove(self.active)
+                        self.state.dirty = True
+                        await self.ensure_saved()
                 finally:
+                    self.active = None
                     self.pending.difference_update(keys)
                     self.jobs.task_done()
+                    async with self.space:
+                        self.space.notify_all()
         finally:
             async with self.space:
                 self.closed = True

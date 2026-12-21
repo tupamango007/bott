@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import discord
 from discord import app_commands
 from discord.ext import commands
-from telegram import BotCommand, ReplyParameters, Update
+from telegram import Message, BotCommand, ReplyParameters, Update
 from telegram.constants import ChatType
 from telegram.error import BadRequest, InvalidToken, NetworkError, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -33,6 +33,7 @@ from formatting import (
     split_message,
 )
 from keep_alive import keep_alive
+from maintenance import backups, configure_logging
 from delivery import DeliveryQueue
 from storage import open_state
 
@@ -201,7 +202,7 @@ class Bridge:
         self.cfg = cfg
         self.state = open_state(cfg.state_file, cfg.storage_backend,
                                 banned=cfg.banned_users, ignore_words=cfg.ignore_words)
-        self.delivery = DeliveryQueue(self.state)
+        self.delivery = DeliveryQueue(self.state, on_failure=self.delivery_failed)
         self.rate = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window)
         self.started_at = time.time()
         self.telegram_ready = False
@@ -211,6 +212,50 @@ class Bridge:
         self.webhooks = {}          # channel_id -> Webhook | None
         self.tasks = set()
         self.discord = DiscordBot(self)
+        self.delivery.restore(self.replay)
+
+    async def delivery_failed(self, record, payload, error):
+        await self.send_log(f"Сбой пересылки {record['id']} ({record['kind']}): {error}", "ERROR")
+        if record["kind"] == "reply" and payload is not record:
+            await payload.add_reaction("❌")
+            await payload.reply("❌ Не удалось завершить отправку в Telegram.", mention_author=False)
+
+    async def run_delivery(self):
+        try:
+            while not (self.telegram_ready and self.discord.is_ready()):
+                await asyncio.sleep(0.5)
+            await self.delivery.run()
+        finally:
+            async with self.delivery.space:
+                self.delivery.closed = True
+                self.delivery.space.notify_all()
+
+    async def replay(self, record):
+        if record["kind"] == "reply":
+            if not self.cfg.two_way or record["channel"] not in self.cfg.discord_channels:
+                return
+            channel = await self.get_channel(record["channel"])
+            if channel is None:
+                raise LookupError("Канал ответа недоступен")
+            message = await channel.fetch_message(record["message"])
+            if not message.reference or message.reference.message_id != record["reference"]:
+                raise ValueError("Исходное сообщение изменилось")
+            await self.send_reply(message)
+            return
+        msgs = [Message.de_json(data, self.tg_app.bot) for data in record["messages"]]
+        if record["kind"] == "edit":
+            await self.apply_edit(msgs[0])
+        elif record["kind"] == "forward":
+            if self.target_channel_id(msgs[0].chat.id) != record["channel"]:
+                raise ValueError("Изменился маршрут")
+            await self.forward(msgs)
+        else:
+            raise ValueError("Неизвестный вид задания")
+
+    async def enqueue_forward(self, keys, msgs):
+        record = {"kind": "forward", "messages": [m.to_dict() for m in msgs],
+                  "channel": self.target_channel_id(msgs[0].chat.id)}
+        await self.delivery.submit(keys, self.forward, msgs, record=record)
 
     # ==================== служебное ====================
     def spawn(self, coro):
@@ -227,7 +272,7 @@ class Bridge:
         if exc:
             log.error("Ошибка в фоновой задаче", exc_info=exc)
             self.state.inc("errors")
-            self.spawn(self.send_log(f"Ошибка в фоновой задаче: {exc!r}", "ERROR"))
+            self.spawn(self.send_log(f"Ошибка в фоновой задаче: {type(exc).__name__}", "ERROR"))
 
     async def send_log(self, message, level="INFO"):
         """Отправляет сообщение в лог-канал Discord, если он задан."""
@@ -250,6 +295,8 @@ class Bridge:
             "discord": discord_ok,
             "telegram": self.telegram_ready,
             "paused": self.state.paused,
+            "queue_depth": len(self.state.outbox),
+            "retries": self.state.stats.get("retries", 0),
             "uptime_seconds": int(time.time() - self.started_at),
         }
 
@@ -272,7 +319,7 @@ class Bridge:
         if channel is None:
             try:
                 channel = await self.discord.fetch_channel(channel_id)
-            except discord.HTTPException:
+            except (discord.NotFound, discord.Forbidden):
                 return None
         return channel
 
@@ -410,10 +457,8 @@ class Bridge:
             data = await self.download(bot, media, limit)
             if data is None:
                 notes.append(self.skipped_note(m, media, limit))
-                self.state.inc("files_skipped")
             else:
                 files.append((media.filename, data))
-                self.state.inc("files_processed")
         return files, notes
 
     @staticmethod
@@ -464,6 +509,8 @@ class Bridge:
         webhook = await self.get_webhook(channel) if self.cfg.use_webhook else None
         first = None
         for i, (text, batch) in enumerate(plan):
+            if i < self.delivery.progress:
+                continue
             kwargs = {"allowed_mentions": NO_MENTIONS}
             if text:
                 kwargs["content"] = text
@@ -478,8 +525,9 @@ class Bridge:
                 sent = await channel.send(**kwargs)
             if first is None:
                 first = sent
-                if on_first:
+                if i == 0 and on_first:
                     on_first(sent, webhook is not None)
+            await self.delivery.checkpoint(i + 1)
         return first, webhook is not None
 
     async def on_tg_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -502,7 +550,7 @@ class Bridge:
             log.info("Игнорируем сообщение от %s: %s", sender_of(msg)[0], reason)
             self.state.inc("blocked")
             return
-        await self.delivery.submit([key], self.forward, [msg])
+        await self.enqueue_forward([key], [msg])
 
     async def queue_album(self, msg):
         gid = (msg.chat.id, msg.media_group_id)
@@ -537,7 +585,7 @@ class Bridge:
                 self.state.inc("blocked")
                 return
         keys = [("tg", m.chat.id, m.message_id) for m in msgs]
-        await self.delivery.submit(keys, self.forward, msgs)
+        await self.enqueue_forward(keys, msgs)
 
     async def forward(self, msgs):
         if any(not self.accepts(m) or self.blocked_reason(m) for m in msgs):
@@ -546,10 +594,7 @@ class Bridge:
         channel_id = self.target_channel_id(first.chat.id)
         channel = await self.get_channel(channel_id)
         if channel is None:
-            log.error("Канал Discord %s не найден", channel_id)
-            self.state.inc("errors")
-            await self.send_log(f"Канал Discord {channel_id} не найден", "ERROR")
-            return
+            raise LookupError("Канал Discord недоступен")
 
         body_msg = next((m for m in msgs if m.text or m.caption), first)
         files, notes = await self.collect_files(msgs, channel)
@@ -570,7 +615,9 @@ class Bridge:
 
         sent, _ = await self.deliver(channel, content, files, reference=reference,
                                      username=self.webhook_username(first), on_first=record_first)
-        if sent:
+        if sent or self.delivery.progress:
+            self.state.inc("files_processed", len(files))
+            self.state.inc("files_skipped", len(notes))
             self.state.inc("messages_processed", len(msgs))
 
     async def on_tg_edit(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -581,7 +628,8 @@ class Bridge:
         if album and msg.message_id in album["msgs"]:
             album["msgs"][msg.message_id] = msg
             return
-        await self.delivery.submit([], self.apply_edit, msg)
+        await self.delivery.submit([], self.apply_edit, msg,
+                                   record={"kind": "edit", "messages": [msg.to_dict()]})
 
     async def apply_edit(self, msg):
         if self.state.paused:
@@ -596,35 +644,32 @@ class Bridge:
 
         if self.blocked_reason(msg):
             # Сообщение отредактировали так, что оно теперь запрещено, — удаляем из Discord
-            self.state.unlink(msg.chat.id, msg.message_id)
-            self.state.inc("blocked")
             try:
                 if webhook:
                     await webhook.delete_message(entry["m"])
                 else:
                     await channel.get_partial_message(entry["m"]).delete()
-            except discord.HTTPException as e:
-                log.warning("Не удалось удалить сообщение %s: %s", entry["m"], e)
+            except discord.NotFound:
+                pass
+            self.state.unlink(msg.chat.id, msg.message_id)
+            self.state.inc("blocked")
             return
 
         content = self.build_content(msg, with_header=not entry.get("wh"),
                                      with_quote=not entry.get("ref"),
                                      notes=entry.get("notes", []))
         chunks = split_message(content) or ["​"]
-        try:
-            if webhook:
-                await webhook.edit_message(entry["m"], content=chunks[0], allowed_mentions=NO_MENTIONS)
-            else:
-                await channel.get_partial_message(entry["m"]).edit(content=chunks[0],
-                                                                   allowed_mentions=NO_MENTIONS)
-            self.state.inc("edits_synced")
-        except discord.HTTPException as e:
-            log.warning("Не удалось обновить сообщение %s: %s", entry["m"], e)
+        if webhook:
+            await webhook.edit_message(entry["m"], content=chunks[0], allowed_mentions=NO_MENTIONS)
+        else:
+            await channel.get_partial_message(entry["m"]).edit(content=chunks[0],
+                                                               allowed_mentions=NO_MENTIONS)
+        self.state.inc("edits_synced")
 
     async def on_tg_error(self, update, context: ContextTypes.DEFAULT_TYPE):
         log.error("Ошибка при обработке обновления Telegram", exc_info=context.error)
         self.state.inc("errors")
-        await self.send_log(f"Ошибка Telegram: {context.error!r}", "ERROR")
+        await self.send_log(f"Ошибка Telegram: {type(context.error).__name__}", "ERROR")
 
     # ==================== Discord → Telegram ====================
     async def relay_to_telegram(self, message: discord.Message):
@@ -636,7 +681,9 @@ class Bridge:
         ref = message.reference
         if not ref or not ref.message_id:
             return
-        await self.delivery.submit([("dc", message.id)], self.send_reply, message)
+        record = {"kind": "reply", "channel": message.channel.id,
+                  "message": message.id, "reference": ref.message_id}
+        await self.delivery.submit([("dc", message.id)], self.send_reply, message, record=record)
 
     async def send_reply(self, message):
         if self.state.paused or not self.telegram_ready:
@@ -648,27 +695,28 @@ class Bridge:
         bot = self.tg_app.bot
         reply = ReplyParameters(message_id=target["m"], allow_sending_without_reply=True)
         text = f"💬 {message.author.display_name}:\n{message.clean_content}".strip()
-        try:
+        if not self.delivery.progress:
             sent = await bot.send_message(chat_id=target["c"], text=text[:4096], reply_parameters=reply)
             self.state.link(target["c"], sent.message_id, message.channel.id, message.id, editable=False)
-            for att in message.attachments:
-                if att.size > TELEGRAM_UPLOAD_LIMIT:
-                    await bot.send_message(chat_id=target["c"], text=f"📎 {att.filename}: {att.url}")
-                    continue
+            await self.delivery.checkpoint(1)
+        for index, att in enumerate(message.attachments, 1):
+            if index < self.delivery.progress:
+                continue
+            if att.size > TELEGRAM_UPLOAD_LIMIT:
+                await bot.send_message(chat_id=target["c"], text=f"📎 {att.filename}: {att.url}")
+            else:
                 data = await att.read()
                 if (att.content_type or "").startswith("image/"):
                     await bot.send_photo(chat_id=target["c"], photo=data, reply_parameters=reply)
                 else:
                     await bot.send_document(chat_id=target["c"], document=data,
                                             filename=att.filename, reply_parameters=reply)
-        except TelegramError as e:
-            log.warning("Не удалось отправить ответ в Telegram: %s", e)
-            self.state.inc("errors")
-            await message.add_reaction("❌")
-            await message.reply(f"❌ Не удалось отправить в Telegram: {e}", mention_author=False)
-            return
+            await self.delivery.checkpoint(index + 1)
         self.state.inc("discord_to_telegram")
-        await message.add_reaction("✅")
+        try:
+            await message.add_reaction("✅")
+        except Exception as exc:
+            log.warning("Ошибка реакции: %s", type(exc).__name__)
 
     # ==================== команды (общие для Telegram и Discord) ====================
     def cmd_pause(self, source):
@@ -726,6 +774,7 @@ class Bridge:
             ("Синхронизировано правок", s["edits_synced"]),
             ("Ответов Discord → Telegram", s["discord_to_telegram"]),
             ("Пропущено повторов", s.get("duplicates", 0)),
+            ("Повторных попыток", s.get("retries", 0)),
             ("В очереди", self.delivery.jobs.qsize()),
             ("Ошибок", s["errors"]),
         ]
@@ -908,9 +957,11 @@ class Bridge:
         tasks = [
             asyncio.create_task(self.run_discord(), name="discord"),
             asyncio.create_task(self.run_telegram(), name="telegram"),
-            asyncio.create_task(self.delivery.run(), name="delivery"),
+            asyncio.create_task(self.run_delivery(), name="delivery"),
             asyncio.create_task(self.autosave(), name="autosave"),
         ]
+        if self.cfg.backup_hours:
+            tasks.append(asyncio.create_task(backups(self.state, self.cfg), name="backups"))
         try:
             await asyncio.gather(*tasks)
         finally:
@@ -1052,6 +1103,7 @@ def main():
     except ConfigError as e:
         log.error("Ошибка настроек: %s", e)
         sys.exit(1)
+    configure_logging(cfg)
     bridge = Bridge(cfg)
     keep_alive(bridge.health, cfg.port)
     try:
