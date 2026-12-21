@@ -1,3 +1,5 @@
+import asyncio
+from dashboard import register
 import logging
 import os
 from threading import Thread
@@ -28,9 +30,11 @@ def run(port):
     app.run(host="0.0.0.0", port=port)
 
 
-def keep_alive(status_provider=None, port=None):
+def keep_alive(status_provider=None, port=None, bridge=None):
     global _status_provider
     _status_provider = status_provider
+    if bridge is not None:
+        register(app, bridge, asyncio.get_running_loop())
     port = port or int(os.environ.get("PORT", 8080))
     # daemon=True — поток не мешает процессу завершиться по Ctrl+C
     t = Thread(target=run, args=(port,), daemon=True)

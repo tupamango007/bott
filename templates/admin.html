@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мост · Управление</title><link rel="stylesheet" href="/static/admin.css"><script defer src="/static/admin.js"></script></head>
+<body><main>
+<header><strong><i>⇄</i> Мост</strong><small>TELEGRAM / DISCORD</small><button id="logout" hidden>Выйти</button></header>
+<form method="post" id="login"><small>ПАНЕЛЬ УПРАВЛЕНИЯ</small><h1>Вход в панель</h1>
+<label>Ключ доступа<input type="password" name="token" autocomplete="off" required></label><button class="accent">Войти →</button></form>
+<p id="notice" role="status"></p>
+<div id="app" hidden>
+<div class="line"><h1>Обзор</h1><button id="pause" class="accent"></button></div>
+<p id="status"></p><div id="metrics"></div>
+<div class="grid"><section><div class="line"><h2>Активность</h2><button id="mode">Сбои</button></div>
+<small>7 ДНЕЙ · UTC</small><div class="legend"><span>● Telegram → Discord</span> <span>● Ответы</span></div>
+<canvas id="chart" height="210" aria-label="Пересылки за неделю"></canvas>
+<details><summary>Числа по дням</summary><div id="days"></div></details></section>
+<section><h2>Пересылка</h2><div id="options"></div></section>
+<section><h2>Маршруты</h2><div id="routes"></div>
+<form data-action="route"><input name="chat" placeholder="ID группы Telegram" required><input name="channel" placeholder="ID канала Discord" required><button>Назначить</button></form></section>
+<section><h2>Модерация</h2><div id="users"></div>
+<form data-action="mute"><input name="user" placeholder="ID Telegram" required><input name="minutes" type="number" min="1" max="43200" value="60" aria-label="Минуты" required><button>Мут, мин</button><button data-alt="ban">Бан</button></form>
+<h3>Стоп-слова</h3><div id="words"></div>
+<form data-action="addword"><input name="value" maxlength="100" placeholder="Слово или фраза" required><button>Добавить</button></form></section></div>
+<footer>Мост 3.0 · Обновление каждые 15 секунд</footer></div></main></body></html>
