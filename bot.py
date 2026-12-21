@@ -33,6 +33,7 @@ from formatting import (
     split_message,
 )
 from keep_alive import keep_alive
+from delivery import DeliveryQueue
 from storage import open_state
 
 log = logging.getLogger("bridge")
@@ -200,6 +201,7 @@ class Bridge:
         self.cfg = cfg
         self.state = open_state(cfg.state_file, cfg.storage_backend,
                                 banned=cfg.banned_users, ignore_words=cfg.ignore_words)
+        self.delivery = DeliveryQueue(self.state)
         self.rate = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window)
         self.started_at = time.time()
         self.telegram_ready = False
@@ -447,7 +449,7 @@ class Bridge:
         self.webhooks[channel.id] = webhook
         return webhook
 
-    async def deliver(self, channel, content, files, *, reference=None, username=None):
+    async def deliver(self, channel, content, files, *, reference=None, username=None, on_first=None):
         """Отправляет текст и файлы в Discord, возвращает (первое сообщение, через вебхук?)."""
         chunks = split_message(content)
         batches = self.batch_files(files, self.file_limit(channel))
@@ -474,7 +476,10 @@ class Bridge:
                     kwargs["reference"] = reference
                     kwargs["mention_author"] = False
                 sent = await channel.send(**kwargs)
-            first = first or sent
+            if first is None:
+                first = sent
+                if on_first:
+                    on_first(sent, webhook is not None)
         return first, webhook is not None
 
     async def on_tg_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -482,6 +487,10 @@ class Bridge:
         if not msg or not self.accepts(msg):
             return
 
+        key = ("tg", msg.chat.id, msg.message_id)
+        if self.delivery.duplicate(key):
+            self.state.inc("duplicates")
+            return
         if msg.media_group_id:
             await self.queue_album(msg)
             return
@@ -493,10 +502,10 @@ class Bridge:
             log.info("Игнорируем сообщение от %s: %s", sender_of(msg)[0], reason)
             self.state.inc("blocked")
             return
-        await self.forward([msg])
+        await self.delivery.submit([key], self.forward, [msg])
 
     async def queue_album(self, msg):
-        gid = msg.media_group_id
+        gid = (msg.chat.id, msg.media_group_id)
         if gid in self.dropped_albums:
             return
         entry = self.albums.get(gid)
@@ -505,8 +514,11 @@ class Bridge:
                 self.dropped_albums.add(gid)
                 asyncio.get_running_loop().call_later(60, self.dropped_albums.discard, gid)
                 return
-            entry = self.albums[gid] = {"msgs": [], "task": None}
-        entry["msgs"].append(msg)
+            entry = self.albums[gid] = {"msgs": {}, "task": None}
+        if msg.message_id in entry["msgs"]:
+            self.state.inc("duplicates")
+            return
+        entry["msgs"][msg.message_id] = msg
         # Перезапускаем таймер на каждом новом фото — альбом не разорвётся на части
         if entry["task"]:
             entry["task"].cancel()
@@ -517,16 +529,19 @@ class Bridge:
         entry = self.albums.pop(gid, None)
         if not entry:
             return
-        msgs = sorted(entry["msgs"], key=lambda m: m.message_id)
+        msgs = sorted(entry["msgs"].values(), key=lambda m: m.message_id)
         for m in msgs:
             reason = self.blocked_reason(m)
             if reason:
                 log.info("Игнорируем альбом от %s: %s", sender_of(m)[0], reason)
                 self.state.inc("blocked")
                 return
-        await self.forward(msgs)
+        keys = [("tg", m.chat.id, m.message_id) for m in msgs]
+        await self.delivery.submit(keys, self.forward, msgs)
 
     async def forward(self, msgs):
+        if any(not self.accepts(m) or self.blocked_reason(m) for m in msgs):
+            return
         first = msgs[0]
         channel_id = self.target_channel_id(first.chat.id)
         channel = await self.get_channel(channel_id)
@@ -547,18 +562,29 @@ class Bridge:
             log.info("Пустое сообщение без поддерживаемого содержимого — пропускаем")
             return
 
-        sent, via_webhook = await self.deliver(channel, content, files, reference=reference,
-                                               username=self.webhook_username(first))
-        if sent:
+        def record_first(sent, via_webhook):
             for m in msgs:
                 self.state.link(m.chat.id, m.message_id, channel.id, sent.id,
                                 wh=via_webhook, ref=reference is not None,
                                 notes=notes, body=m is body_msg)
-        self.state.inc("messages_processed", len(msgs))
+
+        sent, _ = await self.deliver(channel, content, files, reference=reference,
+                                     username=self.webhook_username(first), on_first=record_first)
+        if sent:
+            self.state.inc("messages_processed", len(msgs))
 
     async def on_tg_edit(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
         if not msg or self.state.paused:
+            return
+        album = self.albums.get((msg.chat.id, msg.media_group_id))
+        if album and msg.message_id in album["msgs"]:
+            album["msgs"][msg.message_id] = msg
+            return
+        await self.delivery.submit([], self.apply_edit, msg)
+
+    async def apply_edit(self, msg):
+        if self.state.paused:
             return
         entry = self.state.get_dc(msg.chat.id, msg.message_id)
         if not entry or not entry.get("body", True) or not entry.get("editable", True):
@@ -610,7 +636,12 @@ class Bridge:
         ref = message.reference
         if not ref or not ref.message_id:
             return
-        target = self.state.get_tg(ref.message_id)
+        await self.delivery.submit([("dc", message.id)], self.send_reply, message)
+
+    async def send_reply(self, message):
+        if self.state.paused or not self.telegram_ready:
+            return
+        target = self.state.get_tg(message.reference.message_id)
         if not target:
             return
 
@@ -619,6 +650,7 @@ class Bridge:
         text = f"💬 {message.author.display_name}:\n{message.clean_content}".strip()
         try:
             sent = await bot.send_message(chat_id=target["c"], text=text[:4096], reply_parameters=reply)
+            self.state.link(target["c"], sent.message_id, message.channel.id, message.id, editable=False)
             for att in message.attachments:
                 if att.size > TELEGRAM_UPLOAD_LIMIT:
                     await bot.send_message(chat_id=target["c"], text=f"📎 {att.filename}: {att.url}")
@@ -635,7 +667,6 @@ class Bridge:
             await message.add_reaction("❌")
             await message.reply(f"❌ Не удалось отправить в Telegram: {e}", mention_author=False)
             return
-        self.state.link(target["c"], sent.message_id, message.channel.id, message.id, editable=False)
         self.state.inc("discord_to_telegram")
         await message.add_reaction("✅")
 
@@ -694,6 +725,8 @@ class Bridge:
             ("Отсечено антифлудом", s["rate_limited"]),
             ("Синхронизировано правок", s["edits_synced"]),
             ("Ответов Discord → Telegram", s["discord_to_telegram"]),
+            ("Пропущено повторов", s.get("duplicates", 0)),
+            ("В очереди", self.delivery.jobs.qsize()),
             ("Ошибок", s["errors"]),
         ]
 
@@ -875,6 +908,7 @@ class Bridge:
         tasks = [
             asyncio.create_task(self.run_discord(), name="discord"),
             asyncio.create_task(self.run_telegram(), name="telegram"),
+            asyncio.create_task(self.delivery.run(), name="delivery"),
             asyncio.create_task(self.autosave(), name="autosave"),
         ]
         try:
