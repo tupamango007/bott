@@ -20,6 +20,7 @@ from telegram.error import BadRequest, InvalidToken, NetworkError, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
+from admin import Controls, Panel, card, trusted
 from config import ConfigError, load_config
 from formatting import (
     collect_urls,
@@ -202,6 +203,7 @@ class Bridge:
         self.cfg = cfg
         self.state = open_state(cfg.state_file, cfg.storage_backend,
                                 banned=cfg.banned_users, ignore_words=cfg.ignore_words)
+        self.controls = Controls(cfg, self.state)
         self.delivery = DeliveryQueue(self.state, on_failure=self.delivery_failed)
         self.rate = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window)
         self.started_at = time.time()
@@ -309,6 +311,8 @@ class Bridge:
     def chat_allowed(self, chat):
         if chat.type == ChatType.PRIVATE:
             return self.cfg.allow_private
+        if self.state.route_changes.get(str(chat.id), True) is None:
+            return False
         return chat.id in self.cfg.allowed_chats or chat.id in self.cfg.routes
 
     def target_channel_id(self, chat_id):
@@ -330,6 +334,8 @@ class Bridge:
         if msg.from_user and msg.from_user.is_bot and not msg.sender_chat:
             return False
         sender_id, _, _ = sender_of(msg)
+        if self.controls.muted(sender_id) or (msg.from_user and self.controls.muted(msg.from_user.id)):
+            return False
         if sender_id in self.state.banned:
             return False
         if msg.from_user and msg.from_user.id in self.state.banned:
@@ -383,7 +389,7 @@ class Bridge:
         if not reply or self.cfg.use_webhook:
             return None
         entry = self.state.get_dc(msg.chat.id, reply.message_id)
-        if not entry:
+        if not entry or entry["ch"] != self.target_channel_id(msg.chat.id):
             return None
         return discord.MessageReference(message_id=entry["m"], channel_id=entry["ch"],
                                         fail_if_not_exists=False)
@@ -592,6 +598,8 @@ class Bridge:
             return
         first = msgs[0]
         channel_id = self.target_channel_id(first.chat.id)
+        if self.delivery.active and self.delivery.active["channel"] != channel_id:
+            raise ValueError("Маршрут изменился")
         channel = await self.get_channel(channel_id)
         if channel is None:
             raise LookupError("Канал Discord недоступен")
@@ -634,7 +642,11 @@ class Bridge:
     async def apply_edit(self, msg):
         if self.state.paused:
             return
+        if not self.accepts(msg):
+            return
         entry = self.state.get_dc(msg.chat.id, msg.message_id)
+        if entry and entry["ch"] != self.target_channel_id(msg.chat.id):
+            return
         if not entry or not entry.get("body", True) or not entry.get("editable", True):
             return
         channel = await self.get_channel(entry["ch"])
@@ -686,10 +698,12 @@ class Bridge:
         await self.delivery.submit([("dc", message.id)], self.send_reply, message, record=record)
 
     async def send_reply(self, message):
-        if self.state.paused or not self.telegram_ready:
+        if not self.cfg.two_way or self.state.paused or not self.telegram_ready:
             return
         target = self.state.get_tg(message.reference.message_id)
-        if not target:
+        if not target or self.target_channel_id(target["c"]) != message.channel.id:
+            return
+        if self.state.route_changes.get(str(target["c"]), True) is None:
             return
 
         bot = self.tg_app.bot
@@ -803,6 +817,7 @@ class Bridge:
             "ℹ️ Команды администратора:",
             f"{p}pause / {p}resume — приостановить / возобновить пересылку",
             f"{p}stats — статистика, {p}status — состояние ботов",
+            f"{p}mute <id> <минуты> / {p}unmute <id> — временное ограничение",
             f"{p}ban <id> / {p}unban <id> — чёрный список Telegram, {p}banlist — показать",
             f"{p}addword <слово> / {p}removeword <слово> — стоп-слова, {p}words — показать",
         ])
@@ -884,8 +899,20 @@ class Bridge:
         async def words(update, context):
             await reply(update, self.cmd_words())
 
+        async def mute(update, context):
+            if len(context.args) != 2 or not all(a.isdecimal() for a in context.args):
+                return await reply(update, "Использование: /mute ID минуты")
+            await reply(update, self.controls.mute(int(context.args[0]), int(context.args[1]),
+                                                  f"tg:{update.effective_user.id}"))
+
+        async def unmute(update, context):
+            uid = self._parse_id(context)
+            if not uid:
+                return await reply(update, "Использование: /unmute ID")
+            await reply(update, self.controls.mute(uid, None, f"tg:{update.effective_user.id}"))
+
         public = {"start": start, "help": help_cmd, "id": my_id}
-        admin = {"pause": pause, "resume": resume, "stats": stats, "status": status,
+        admin = {"mute": mute, "unmute": unmute, "pause": pause, "resume": resume, "stats": stats, "status": status,
                  "ban": ban, "unban": unban, "banlist": banlist,
                  "addword": addword, "removeword": removeword, "words": words}
         for name, func in public.items():
@@ -1038,7 +1065,64 @@ class AdminCog(commands.Cog):
 
     @commands.hybrid_command(name="help", description="Список команд")
     async def help(self, ctx):
-        await ctx.send(self.bridge.help_text(ctx.clean_prefix if ctx.interaction is None else "/"))
+        prefix = ctx.clean_prefix if ctx.interaction is None else "/"
+        text = self.bridge.help_text(prefix) + (
+            f"\n{prefix}panel / {prefix}settings — панель и настройки"
+            f"\n{prefix}routes / {prefix}route / {prefix}unroute — маршруты"
+            f"\n{prefix}mutelist — временные ограничения")
+        await ctx.send(embed=discord.Embed(title="Управление мостом", description=text, color=0x238A83),
+                       ephemeral=True)
+
+    async def cog_check(self, ctx):
+        return ctx.command.name == "help" or trusted(self.bridge, ctx.guild)
+
+    @commands.hybrid_command(name="panel", description="Открыть панель управления на 5 минут")
+    @admin_only()
+    async def panel(self, ctx):
+        await ctx.send(embed=card(self.bridge, "Панель управления"),
+                       view=Panel(self.bridge, ctx.author.id), ephemeral=True)
+
+    @commands.hybrid_command(name="settings", description="Настроить пересылку без перезапуска")
+    @admin_only()
+    async def settings(self, ctx):
+        await ctx.send(embed=card(self.bridge, "Настройки"),
+                       view=Panel(self.bridge, ctx.author.id), ephemeral=True)
+
+    @commands.hybrid_command(name="routes", description="Маршруты Telegram → Discord")
+    @admin_only()
+    async def routes(self, ctx):
+        await ctx.send(embed=card(self.bridge, "Маршруты"), ephemeral=True)
+
+    @commands.hybrid_command(name="route", description="Направить группу или канал Telegram в канал Discord")
+    @admin_only()
+    async def route(self, ctx, chat_id: int, channel: discord.TextChannel):
+        if channel.guild.id != ctx.guild.id:
+            return await ctx.send("Выберите канал этого сервера.", ephemeral=True)
+        permissions = channel.permissions_for(ctx.guild.me)
+        if not (permissions.view_channel and permissions.send_messages and permissions.attach_files):
+            return await ctx.send("Боту нужны права просмотра, отправки и вложений.", ephemeral=True)
+        await ctx.send(self.bridge.controls.route(chat_id, channel.id, ctx.author.id), ephemeral=True)
+
+    @commands.hybrid_command(name="unroute", description="Отключить пересылку из чата Telegram")
+    @admin_only()
+    async def unroute(self, ctx, chat_id: int):
+        await ctx.send(self.bridge.controls.route(chat_id, None, ctx.author.id), ephemeral=True)
+
+    @commands.hybrid_command(name="mute", description="Временно отключить пересылку пользователя Telegram")
+    @admin_only()
+    async def mute(self, ctx, user_id: int, minutes: int):
+        await ctx.send(self.bridge.controls.mute(user_id, minutes, ctx.author.id), ephemeral=True)
+
+    @commands.hybrid_command(name="unmute", description="Снять временное ограничение Telegram")
+    @admin_only()
+    async def unmute(self, ctx, user_id: int):
+        await ctx.send(self.bridge.controls.mute(user_id, None, ctx.author.id), ephemeral=True)
+
+    @commands.hybrid_command(name="mutelist", description="Действующие ограничения Telegram")
+    @admin_only()
+    async def mutelist(self, ctx):
+        for chunk in split_message(self.bridge.controls.mute_list()):
+            await ctx.send(chunk, ephemeral=True)
 
     @commands.hybrid_command(name="pause", description="Приостановить пересылку")
     @admin_only()
@@ -1054,15 +1138,12 @@ class AdminCog(commands.Cog):
                              description="Показать статистику")
     @admin_only()
     async def stats(self, ctx):
-        embed = discord.Embed(title="📊 Статистика бота", color=0x00FF00)
-        for name, value in self.bridge.stats_lines():
-            embed.add_field(name=name, value=value)
-        await ctx.send(embed=embed)
+        await ctx.send(embed=card(self.bridge, "Статистика"), ephemeral=True)
 
     @commands.hybrid_command(name="status", description="Состояние ботов")
     @admin_only()
     async def status(self, ctx):
-        await ctx.send(self.bridge.cmd_status())
+        await ctx.send(embed=card(self.bridge, "Состояние"), ephemeral=True)
 
     @commands.hybrid_command(name="ban", description="Забанить пользователя Telegram по ID")
     @admin_only()

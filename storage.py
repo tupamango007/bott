@@ -40,6 +40,9 @@ class State:
         self.stats = dict(DEFAULT_STATS)
         self.tg_to_dc = {}
         self.dc_to_tg = {}
+        self.mutes = {}
+        self.settings = {}
+        self.route_changes = {}
         self.outbox = []
         self.dirty = False
         self.load()
@@ -60,6 +63,9 @@ class State:
         for field in ("stats", "tg_to_dc", "dc_to_tg"):
             if not isinstance(data.get(field, {}), dict):
                 raise ValueError(f"Некорректное поле {field}")
+        self.mutes = dict(data.get("mutes", {}))
+        self.settings = dict(data.get("settings", {}))
+        self.route_changes = dict(data.get("route_changes", {}))
         self.outbox = data.get("outbox", [])
         if not isinstance(self.outbox, list):
             raise ValueError("Повреждена очередь")
@@ -73,6 +79,9 @@ class State:
 
     def _snapshot(self):
         return {
+            "mutes": self.mutes,
+            "settings": self.settings,
+            "route_changes": self.route_changes,
             "outbox": self.outbox,
             "banned": sorted(self.banned),
             "ignore_words": self.ignore_words,
