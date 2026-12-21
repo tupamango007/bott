@@ -6,3 +6,7 @@ bot_state.json
 .state-*.json
 .venv/
 venv/
+
+*.db
+*.db-*
+.state-*.json.bak

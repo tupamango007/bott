@@ -1,4 +1,4 @@
-"""Постоянное хранилище состояния бота в JSON-файле.
+"""Постоянное хранилище состояния бота в JSON или SQLite.
 
 Хранит чёрный список, стоп-слова, паузу, статистику и связи между
 сообщениями Telegram и Discord (для правок, ответов и двусторонней пересылки).
@@ -7,6 +7,13 @@ import json
 import logging
 import os
 import tempfile
+from contextlib import closing
+from pathlib import Path
+
+try:
+    import sqlite3
+except ImportError:
+    sqlite3 = None
 
 log = logging.getLogger("bridge.storage")
 
@@ -40,12 +47,18 @@ class State:
     def load(self):
         if not self.path or not os.path.exists(self.path):
             return
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError) as e:
-            log.error("Не удалось прочитать %s: %s — начинаем с пустого состояния", self.path, e)
-            return
+        with open(self.path, encoding="utf-8") as f:
+            self._restore(json.load(f))
+
+    def _restore(self, data):
+        if not isinstance(data, dict) or not isinstance(data.get("paused", False), bool):
+            raise ValueError("Некорректное состояние бота")
+        for field in ("banned", "ignore_words"):
+            if not isinstance(data.get(field, []), list):
+                raise ValueError(f"Некорректное поле {field}")
+        for field in ("stats", "tg_to_dc", "dc_to_tg"):
+            if not isinstance(data.get(field, {}), dict):
+                raise ValueError(f"Некорректное поле {field}")
         self.banned |= {int(x) for x in data.get("banned", [])}
         if "ignore_words" in data:
             self.ignore_words = list(data["ignore_words"])
@@ -54,10 +67,8 @@ class State:
         self.tg_to_dc = dict(data.get("tg_to_dc", {}))
         self.dc_to_tg = dict(data.get("dc_to_tg", {}))
 
-    def save(self):
-        if not self.path:
-            return
-        data = {
+    def _snapshot(self):
+        return {
             "banned": sorted(self.banned),
             "ignore_words": self.ignore_words,
             "paused": self.paused,
@@ -65,6 +76,19 @@ class State:
             "tg_to_dc": self.tg_to_dc,
             "dc_to_tg": self.dc_to_tg,
         }
+
+    def save(self):
+        if not self.path:
+            return
+        self.dirty = True
+        try:
+            self._write(self._snapshot())
+        except OSError as e:
+            log.error("Не удалось сохранить состояние: %s", e)
+        else:
+            self.dirty = False
+
+    def _write(self, data):
         directory = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=".state-", suffix=".json")
@@ -72,9 +96,7 @@ class State:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=1)
             os.replace(tmp, self.path)
-            self.dirty = False
-        except OSError as e:
-            log.error("Не удалось сохранить состояние: %s", e)
+        finally:
             try:
                 os.unlink(tmp)
             except OSError:
@@ -158,3 +180,67 @@ class State:
             self.dc_to_tg.pop(str(entry["m"]), None)
             self.dirty = True
         return entry
+
+
+class SQLiteState(State):
+    """Один согласованный снимок, включая обе стороны связей сообщений."""
+
+    def __init__(self, path, source, **defaults):
+        self.source = source
+        super().__init__(path, **defaults)
+
+    def load(self):
+        if self.path.exists():
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT payload FROM bot_state WHERE id = 1").fetchone()
+            if row is None:
+                raise ValueError("В базе отсутствует состояние бота")
+            self._restore(json.loads(row[0]))
+            return
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.source.exists():
+            raw = self.source.read_bytes()
+            self._restore(json.loads(raw))
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".state-",
+                                             suffix=".json.bak", delete=False) as backup:
+                backup.write(raw)
+            log.info("Копия состояния перед переносом: %s", backup.name)
+
+        # Публикуем только полностью записанную БД, не заменяя существующую.
+        with tempfile.TemporaryDirectory(dir=self.path.parent) as tmp:
+            candidate = Path(tmp) / "state.db"
+            with closing(sqlite3.connect(candidate)) as db, db:
+                db.execute("CREATE TABLE bot_state (id INTEGER PRIMARY KEY CHECK(id=1), "
+                           "payload TEXT NOT NULL)")
+                db.execute("INSERT INTO bot_state VALUES (1, ?)",
+                           (json.dumps(self._snapshot(), ensure_ascii=False),))
+            os.link(candidate, self.path)
+
+    def _write(self, data):
+        try:
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True,
+                                         timeout=0.1)) as db, db:
+                result = db.execute("UPDATE bot_state SET payload=? WHERE id=1",
+                                    (json.dumps(data, ensure_ascii=False),))
+                if result.rowcount != 1:
+                    raise OSError("В базе отсутствует состояние бота")
+        except sqlite3.Error as exc:
+            raise OSError(str(exc)) from exc
+
+
+def open_state(path, backend="auto", **defaults):
+    source = Path(path).absolute()
+    database = source.with_name("bot.db") if source.name == "bot_state.json" else source.with_suffix(".db")
+    if backend not in ("auto", "json", "sqlite"):
+        raise ValueError("STORAGE_BACKEND должен быть auto, json или sqlite")
+    if backend == "json":
+        return State(source, **defaults)
+    if database == source:
+        raise ValueError("STATE_FILE должен указывать на исходный JSON")
+    if sqlite3 is None:
+        if backend == "sqlite" or database.exists():
+            raise RuntimeError("Требуется sqlite3. Загрузка устаревшего JSON запрещена")
+        log.warning("sqlite3 недоступен, используется JSON")
+        return State(source, **defaults)
+    return SQLiteState(database, source, **defaults)

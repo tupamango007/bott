@@ -102,6 +102,7 @@ class Config:
     strip_links: bool = True
     state_file: str = "bot_state.json"
     port: int = 8080
+    storage_backend: str = "auto"
 
     @property
     def discord_channels(self):
@@ -155,5 +156,6 @@ def load_config():
         two_way=_bool("TWO_WAY", False),
         strip_links=_bool("STRIP_LINKS", True),
         state_file=_raw("STATE_FILE", "bot_state.json") or "bot_state.json",
+        storage_backend=_raw("STORAGE_BACKEND", "auto").lower(),
         port=_int("PORT", 8080),
     )

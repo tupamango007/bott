@@ -33,7 +33,7 @@ from formatting import (
     split_message,
 )
 from keep_alive import keep_alive
-from storage import State
+from storage import open_state
 
 log = logging.getLogger("bridge")
 
@@ -198,7 +198,8 @@ class RateLimiter:
 class Bridge:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.state = State(cfg.state_file, banned=cfg.banned_users, ignore_words=cfg.ignore_words)
+        self.state = open_state(cfg.state_file, cfg.storage_backend,
+                                banned=cfg.banned_users, ignore_words=cfg.ignore_words)
         self.rate = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window)
         self.started_at = time.time()
         self.telegram_ready = False
