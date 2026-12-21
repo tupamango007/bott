@@ -77,6 +77,19 @@ def _routes(name):
     return routes
 
 
+def topic_routes(value):
+    routes = {}
+    for item in _split(value):
+        try:
+            chat, topic, thread = map(int, item.split(":"))
+        except ValueError:
+            raise ConfigError("TOPIC_ROUTES: нужен формат chat_id:topic_id:thread_id")
+        if chat >= 0 or min(topic, thread) <= 0 or (chat, topic) in routes or thread in routes.values():
+            raise ConfigError("TOPIC_ROUTES: неверный ID или повторный маршрут")
+        routes[chat, topic] = thread
+    return routes
+
+
 @dataclass
 class Config:
     telegram_token: str
@@ -106,10 +119,13 @@ class Config:
     backup_hours: int = 24
     backup_keep: int = 7
     log_file: str = ""
+    topics: dict = field(default_factory=dict)
+    reactions: bool = False
+    panel_token: str = field(default="", repr=False)
 
     @property
     def discord_channels(self):
-        channels = set(self.routes.values())
+        channels = set(self.routes.values()) | set(self.topics.values())
         if self.discord_channel_id:
             channels.add(self.discord_channel_id)
         return channels
@@ -126,6 +142,10 @@ def load_config():
     if missing:
         raise ConfigError("Не заданы переменные окружения: " + ", ".join(missing))
 
+    panel_token = _raw("PANEL_TOKEN")
+    if panel_token and (len(panel_token) < 32 or not panel_token.isascii()
+                        or not panel_token.isprintable() or panel_token in (telegram_token, discord_token)):
+        raise ConfigError("PANEL_TOKEN: используйте отдельный случайный ключ от 32 символов ASCII")
     routes = _routes("ROUTES")
     channel_id = _int("DISCORD_CHANNEL_ID")
     if not channel_id and not routes:
@@ -134,7 +154,7 @@ def load_config():
     allowed_chats = _int_list("ALLOWED_CHATS")
     # По умолчанию: если группы не указаны — пересылаем только личные сообщения,
     # если указаны — только из них (как и раньше). ALLOW_PRIVATE меняет поведение.
-    allow_private = _bool("ALLOW_PRIVATE", not (allowed_chats or routes))
+    allow_private = _bool("ALLOW_PRIVATE", not (allowed_chats or routes or _raw("TOPIC_ROUTES")))
 
     hours = _int("BACKUP_HOURS", 24)
     keep = _int("BACKUP_KEEP", 7)
@@ -142,6 +162,9 @@ def load_config():
         raise ConfigError("Нужно BACKUP_HOURS >= 0 и BACKUP_KEEP >= 1")
 
     return Config(
+        topics=topic_routes(_raw("TOPIC_ROUTES")),
+        reactions=_bool("SYNC_REACTIONS", False),
+        panel_token=panel_token,
         backup_hours=hours,
         backup_keep=keep,
         log_file=_raw("LOG_FILE"),

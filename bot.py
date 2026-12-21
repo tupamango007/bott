@@ -17,7 +17,7 @@ from discord.ext import commands
 from telegram import Message, BotCommand, ReplyParameters, Update
 from telegram.constants import ChatType
 from telegram.error import BadRequest, InvalidToken, NetworkError, TelegramError
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import MessageReactionHandler, Application, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
 from admin import Controls, Panel, card, trusted
@@ -34,6 +34,7 @@ from formatting import (
     split_message,
 )
 from keep_alive import keep_alive
+from reactions import Reactions
 from maintenance import backups, configure_logging
 from delivery import DeliveryQueue
 from storage import open_state
@@ -214,6 +215,7 @@ class Bridge:
         self.webhooks = {}          # channel_id -> Webhook | None
         self.tasks = set()
         self.discord = DiscordBot(self)
+        self.reactions = Reactions(self)
         self.delivery.restore(self.replay)
 
     async def delivery_failed(self, record, payload, error):
@@ -248,7 +250,7 @@ class Bridge:
         if record["kind"] == "edit":
             await self.apply_edit(msgs[0])
         elif record["kind"] == "forward":
-            if self.target_channel_id(msgs[0].chat.id) != record["channel"]:
+            if self.destination(msgs[0]) != record["channel"]:
                 raise ValueError("Изменился маршрут")
             await self.forward(msgs)
         else:
@@ -256,7 +258,7 @@ class Bridge:
 
     async def enqueue_forward(self, keys, msgs):
         record = {"kind": "forward", "messages": [m.to_dict() for m in msgs],
-                  "channel": self.target_channel_id(msgs[0].chat.id)}
+                  "channel": self.destination(msgs[0])}
         await self.delivery.submit(keys, self.forward, msgs, record=record)
 
     # ==================== служебное ====================
@@ -315,7 +317,18 @@ class Bridge:
             return False
         return chat.id in self.cfg.allowed_chats or chat.id in self.cfg.routes
 
-    def target_channel_id(self, chat_id):
+    @staticmethod
+    def topic(msg):
+        return getattr(msg, "message_thread_id", None) if getattr(msg, "is_topic_message", False) else None
+
+    def destination(self, msg):
+        return self.target_channel_id(msg.chat.id, self.topic(msg))
+
+    def target_channel_id(self, chat_id, topic=None):
+        if self.state.route_changes.get(str(chat_id), True) is None:
+            return None
+        if (chat_id, topic) in self.cfg.topics:
+            return self.cfg.topics[chat_id, topic]
         return self.cfg.routes.get(chat_id, self.cfg.discord_channel_id)
 
     async def get_channel(self, channel_id):
@@ -342,7 +355,9 @@ class Bridge:
             return False
         if self.cfg.allowed_users and (not msg.from_user or msg.from_user.id not in self.cfg.allowed_users):
             return False
-        return self.chat_allowed(msg.chat)
+        return bool(self.destination(msg)) and (
+            self.chat_allowed(msg.chat) or (msg.chat.id, self.topic(msg)) in self.cfg.topics
+        )
 
     def blocked_reason(self, msg):
         text = msg.text or msg.caption or ""
@@ -389,7 +404,7 @@ class Bridge:
         if not reply or self.cfg.use_webhook:
             return None
         entry = self.state.get_dc(msg.chat.id, reply.message_id)
-        if not entry or entry["ch"] != self.target_channel_id(msg.chat.id):
+        if not entry or entry["ch"] != self.destination(msg):
             return None
         return discord.MessageReference(message_id=entry["m"], channel_id=entry["ch"],
                                         fail_if_not_exists=False)
@@ -597,7 +612,7 @@ class Bridge:
         if any(not self.accepts(m) or self.blocked_reason(m) for m in msgs):
             return
         first = msgs[0]
-        channel_id = self.target_channel_id(first.chat.id)
+        channel_id = self.destination(first)
         if self.delivery.active and self.delivery.active["channel"] != channel_id:
             raise ValueError("Маршрут изменился")
         channel = await self.get_channel(channel_id)
@@ -618,7 +633,7 @@ class Bridge:
         def record_first(sent, via_webhook):
             for m in msgs:
                 self.state.link(m.chat.id, m.message_id, channel.id, sent.id,
-                                wh=via_webhook, ref=reference is not None,
+                                topic=self.topic(m), wh=via_webhook, ref=reference is not None,
                                 notes=notes, body=m is body_msg)
 
         sent, _ = await self.deliver(channel, content, files, reference=reference,
@@ -645,7 +660,7 @@ class Bridge:
         if not self.accepts(msg):
             return
         entry = self.state.get_dc(msg.chat.id, msg.message_id)
-        if entry and entry["ch"] != self.target_channel_id(msg.chat.id):
+        if entry and entry["ch"] != self.destination(msg):
             return
         if not entry or not entry.get("body", True) or not entry.get("editable", True):
             return
@@ -701,29 +716,33 @@ class Bridge:
         if not self.cfg.two_way or self.state.paused or not self.telegram_ready:
             return
         target = self.state.get_tg(message.reference.message_id)
-        if not target or self.target_channel_id(target["c"]) != message.channel.id:
+        if not target:
             return
-        if self.state.route_changes.get(str(target["c"]), True) is None:
+        original = self.state.get_dc(target["c"], target["m"])
+        if not original or original["ch"] != message.channel.id:
+            return
+        topic = original.get("topic")
+        if self.target_channel_id(target["c"], topic) != message.channel.id:
             return
 
         bot = self.tg_app.bot
         reply = ReplyParameters(message_id=target["m"], allow_sending_without_reply=True)
         text = f"💬 {message.author.display_name}:\n{message.clean_content}".strip()
         if not self.delivery.progress:
-            sent = await bot.send_message(chat_id=target["c"], text=text[:4096], reply_parameters=reply)
-            self.state.link(target["c"], sent.message_id, message.channel.id, message.id, editable=False)
+            sent = await bot.send_message(chat_id=target["c"], message_thread_id=topic, text=text[:4096], reply_parameters=reply)
+            self.state.link(target["c"], sent.message_id, message.channel.id, message.id, editable=False, topic=topic)
             await self.delivery.checkpoint(1)
         for index, att in enumerate(message.attachments, 1):
             if index < self.delivery.progress:
                 continue
             if att.size > TELEGRAM_UPLOAD_LIMIT:
-                await bot.send_message(chat_id=target["c"], text=f"📎 {att.filename}: {att.url}")
+                await bot.send_message(chat_id=target["c"], message_thread_id=topic, text=f"📎 {att.filename}: {att.url}")
             else:
                 data = await att.read()
                 if (att.content_type or "").startswith("image/"):
-                    await bot.send_photo(chat_id=target["c"], photo=data, reply_parameters=reply)
+                    await bot.send_photo(chat_id=target["c"], message_thread_id=topic, photo=data, reply_parameters=reply)
                 else:
-                    await bot.send_document(chat_id=target["c"], document=data,
+                    await bot.send_document(chat_id=target["c"], message_thread_id=topic, document=data,
                                             filename=att.filename, reply_parameters=reply)
             await self.delivery.checkpoint(index + 1)
         self.state.inc("discord_to_telegram")
@@ -788,6 +807,7 @@ class Bridge:
             ("Синхронизировано правок", s["edits_synced"]),
             ("Ответов Discord → Telegram", s["discord_to_telegram"]),
             ("Пропущено повторов", s.get("duplicates", 0)),
+            ("Реакций", s.get("reactions", 0)),
             ("Повторных попыток", s.get("retries", 0)),
             ("В очереди", self.delivery.jobs.qsize()),
             ("Ошибок", s["errors"]),
@@ -854,7 +874,9 @@ class Bridge:
             await reply(update, "👋 Привет! Всё, что вы сюда напишете, будет переслано в Discord.")
 
         async def my_id(update, context):
-            await reply(update, f"Ваш ID: {update.effective_user.id}\nID чата: {update.effective_chat.id}")
+            topic = self.topic(update.effective_message)
+            suffix = f"\nID темы: {topic}" if topic else ""
+            await reply(update, f"Ваш ID: {update.effective_user.id}\nID чата: {update.effective_chat.id}{suffix}")
 
         async def help_cmd(update, context):
             text = self.help_text("/") if self.is_tg_admin(update) else \
@@ -924,6 +946,7 @@ class Bridge:
             (filters.UpdateType.MESSAGE | filters.UpdateType.CHANNEL_POST) & ~filters.COMMAND,
             self.on_tg_message))
         app.add_handler(MessageHandler(filters.UpdateType.EDITED, self.on_tg_edit))
+        app.add_handler(MessageReactionHandler(self.reactions.telegram))
         app.add_error_handler(self.on_tg_error)
         return app
 
@@ -979,6 +1002,7 @@ class Bridge:
             await self.discord.close()
 
     async def run(self):
+        keep_alive(self.health, self.cfg.port, self)
         if not self.cfg.admin_ids:
             log.warning("ADMIN_IDS не задан — Telegram-команды администратора недоступны никому")
         tasks = [
@@ -1019,6 +1043,12 @@ class DiscordBot(commands.Bot):
     async def on_ready(self):
         log.info("Discord бот %s подключился", self.user)
         await self.bridge.send_log(f"Discord бот {self.user} подключился")
+
+    async def on_raw_reaction_add(self, payload):
+        await self.bridge.reactions.discord(payload, True)
+
+    async def on_raw_reaction_remove(self, payload):
+        await self.bridge.reactions.discord(payload, False)
 
     async def on_message(self, message):
         if message.author.bot or message.webhook_id:
@@ -1186,7 +1216,6 @@ def main():
         sys.exit(1)
     configure_logging(cfg)
     bridge = Bridge(cfg)
-    keep_alive(bridge.health, cfg.port)
     try:
         asyncio.run(bridge.run())
     except KeyboardInterrupt:

@@ -36,7 +36,7 @@ def configure_logging(cfg):
                                                backupCount=3, encoding="utf-8"))
         except OSError:
             log.warning("Файл журнала недоступен, используется консоль")
-    formatter = SafeFormatter((cfg.telegram_token, cfg.discord_token))
+    formatter = SafeFormatter((cfg.telegram_token, cfg.discord_token, cfg.panel_token))
     for handler in root.handlers:
         handler.setFormatter(formatter)
 

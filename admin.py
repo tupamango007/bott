@@ -6,7 +6,7 @@ import discord
 
 log = logging.getLogger("bridge.admin")
 OPTIONS = {"two_way": "Ответы в Telegram", "strip_links": "Удаление ссылок",
-           "use_webhook": "Вебхуки"}
+           "use_webhook": "Вебхуки", "reactions": "Реакции"}
 
 
 class Controls:
@@ -101,11 +101,13 @@ def card(bridge, page):
             embed.add_field(name=name, value=str(value))
     elif page == "Маршруты":
         lines = [f"`{chat}` → <#{channel}>" for chat, channel in sorted(bridge.cfg.routes.items())]
+        lines.extend(f"`{chat}/{topic}` → <#{thread}>" for (chat, topic), thread in bridge.cfg.topics.items()
+                     if bridge.state.route_changes.get(str(chat), True) is not None)
         lines.extend(f"`{chat}` → отключён" for chat, channel in bridge.state.route_changes.items()
                      if channel is None)
-        embed.description = "\n".join(lines[:70]) or "Отдельных маршрутов нет."
-        if len(lines) > 70:
-            embed.description += f"\nЕщё маршрутов: {len(lines)-70}"
+        embed.description = "\n".join(lines[:50]) or "Отдельных маршрутов нет."
+        if len(lines) > 50:
+            embed.description += f"\nЕщё маршрутов: {len(lines)-50}"
         if bridge.cfg.discord_channel_id:
             embed.add_field(name="Основной канал", value=f"<#{bridge.cfg.discord_channel_id}>")
     elif page == "Настройки":
@@ -116,7 +118,7 @@ def card(bridge, page):
         embed.add_field(name="Заданий", value=str(len(bridge.state.outbox)))
         embed.add_field(name="Ошибок", value=str(bridge.state.stats["errors"]))
         embed.add_field(name="Повторов", value=str(bridge.state.stats.get("retries", 0)))
-    embed.set_footer(text="Telegram ↔ Discord  •  2.1")
+    embed.set_footer(text="Telegram ↔ Discord  •  3.0")
     return embed
 
 
@@ -174,3 +176,7 @@ class Panel(discord.ui.View):
     @discord.ui.button(row=1)
     async def use_webhook(self, interaction, button):
         await self.show(interaction, "Настройки", self.bridge.controls.toggle("use_webhook", self.owner))
+
+    @discord.ui.button(row=1)
+    async def reactions(self, interaction, button):
+        await self.show(interaction, "Настройки", self.bridge.controls.toggle("reactions", self.owner))

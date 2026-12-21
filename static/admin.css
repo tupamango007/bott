@@ -1,0 +1,30 @@
+:root{color-scheme:dark;--mint:#65e8c1;--line:#28333f;--muted:#a1afc0}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at 12% 0,#123130,transparent 36%),#0a1018;color:#edf4fa;font:15px/1.5 system-ui,sans-serif;min-height:100vh}
+main{width:min(1120px,93%);margin:auto}
+header,.line,.row,.legend,form{display:flex;align-items:center;gap:12px}
+header{height:84px;border-bottom:1px solid var(--line)}
+header strong{font-size:23px}i{font-style:normal;color:var(--mint);font-size:27px}
+header button{margin-left:auto}
+small,footer,summary,p{color:var(--muted)}small{font-size:11px;letter-spacing:1px}
+h1{font-size:32px;letter-spacing:-1px;margin:20px 0 4px}h2{font-size:18px;margin:0}h3{font-size:15px}
+button,input{font:inherit;border:1px solid #344352;border-radius:10px;padding:9px 13px;color:inherit;background:#1c2936}
+button{cursor:pointer;font-weight:600;font-size:13px}button:hover{border-color:var(--mint)}
+.accent,.on{background:var(--mint);color:#08241c;border-color:transparent}
+input{background:#0b121d;min-width:0;flex:1}
+#login,section,article{background:#121c27;border:1px solid var(--line);border-radius:18px;padding:22px}
+#login{display:block;max-width:420px;margin:12vh auto 20px}
+#login input,#login button{display:block;width:100%;margin-top:14px}
+[hidden]{display:none!important}
+#metrics,.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin:18px 0}
+.grid{grid-template-columns:1.35fr 1fr}
+section{min-width:0}article b{display:block;font-size:29px;font-variant-numeric:tabular-nums}
+.line,.row{justify-content:space-between}
+.row{border-bottom:1px solid var(--line);padding:13px 0;overflow-wrap:anywhere}
+.row button{flex-shrink:0}
+.legend{margin:14px 0;color:var(--mint);font-size:13px}.legend span+span{color:#ae9aff}
+canvas{width:100%;height:210px}summary{cursor:pointer}
+form{margin-top:16px;flex-wrap:wrap;gap:6px}form input{flex-basis:110px}
+#notice:not(:empty){position:sticky;top:10px;background:#1a3540;color:white;border-radius:10px;padding:12px;z-index:2}
+footer{padding:18px 0 36px;font-size:13px}
+@media(max-width:800px){.grid{grid-template-columns:1fr}#metrics{grid-template-columns:1fr 1fr;gap:10px}article,section{padding:14px}header small{display:none}.legend{flex-wrap:wrap}}

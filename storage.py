@@ -3,6 +3,7 @@
 Хранит чёрный список, стоп-слова, паузу, статистику и связи между
 сообщениями Telegram и Discord (для правок, ответов и двусторонней пересылки).
 """
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -37,6 +38,7 @@ class State:
         self.banned = set(banned)
         self.ignore_words = list(ignore_words)
         self.paused = False
+        self.daily = {}
         self.stats = dict(DEFAULT_STATS)
         self.tg_to_dc = {}
         self.dc_to_tg = {}
@@ -73,6 +75,7 @@ class State:
         if "ignore_words" in data:
             self.ignore_words = list(data["ignore_words"])
         self.paused = bool(data.get("paused", False))
+        self.daily = dict(data.get("daily", {}))
         self.stats.update({k: int(v) for k, v in data.get("stats", {}).items()})
         self.tg_to_dc = dict(data.get("tg_to_dc", {}))
         self.dc_to_tg = dict(data.get("dc_to_tg", {}))
@@ -87,6 +90,7 @@ class State:
             "ignore_words": self.ignore_words,
             "paused": self.paused,
             "stats": self.stats,
+            "daily": self.daily,
             "tg_to_dc": self.tg_to_dc,
             "dc_to_tg": self.dc_to_tg,
         }
@@ -122,6 +126,11 @@ class State:
 
     # ---------- статистика ----------
     def inc(self, key, amount=1):
+        day = datetime.now(timezone.utc).date().isoformat()
+        counts = self.daily.setdefault(day, {})
+        counts[key] = counts.get(key, 0) + amount
+        if len(self.daily) > 30:
+            del self.daily[min(self.daily)]
         self.stats[key] = self.stats.get(key, 0) + amount
         self.dirty = True
 
