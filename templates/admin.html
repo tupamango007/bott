@@ -19,14 +19,25 @@
 <div class="style-grid">
 <form id="designer">
 <label>Стиль<select name="mode">
-<option value="classic">Исходный</option><option value="compact">Компактный</option>
+<option value="news">Новостной канал</option><option value="classic">Исходный</option><option value="compact">Компактный</option>
 <option value="detail">Подробный</option><option value="minimal">Минималистичный</option>
 <option value="embed">Embed</option><option value="custom">Свой шаблон</option></select></label>
 <div class="flags">
+<label><input name="source" type="checkbox"> Канал-источник</label>
 <label><input name="name" type="checkbox"> Имя</label>
 <label><input name="username" type="checkbox"> Username</label>
 <label><input name="time" type="checkbox"> Время UTC</label>
 <label><input name="id" type="checkbox"> ID</label>
+</div>
+<div class="flags" id="newsFlags">
+<label><input name="clean" type="checkbox"> Убирать рекламу</label>
+<label><input name="spoilers" type="checkbox"> Спойлеры утечек</label>
+<label><input name="categories" type="checkbox"> Рубрики</label>
+<label><input name="dedup" type="checkbox"> Без повторов</label>
+<label><input name="votes" type="checkbox"> 👍 🔥 ❤️</label>
+<label><input name="compress" type="checkbox"> Сжимать видео</label>
+<label><input name="previews" type="checkbox"> Превью</label>
+<label><input name="original" type="checkbox"> Оригинал</label>
 </div>
 <label id="pick">Цвет Embed <input name="color" type="color"></label>
 <label id="custom">Шаблон<textarea name="template" maxlength="500" rows="4"></textarea>

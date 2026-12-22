@@ -119,6 +119,7 @@ class Config:
     backup_hours: int = 24
     backup_keep: int = 7
     log_file: str = ""
+    news_sources: list = field(default_factory=list)
     topics: dict = field(default_factory=dict)
     reactions: bool = False
     panel_token: str = field(default="", repr=False)
@@ -162,6 +163,7 @@ def load_config():
         raise ConfigError("Нужно BACKUP_HOURS >= 0 и BACKUP_KEEP >= 1")
 
     return Config(
+        news_sources=[x.lower().lstrip("@") for x in _split(_raw("NEWS_SOURCES"))],
         topics=topic_routes(_raw("TOPIC_ROUTES")),
         reactions=_bool("SYNC_REACTIONS", False),
         panel_token=panel_token,

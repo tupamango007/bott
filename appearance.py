@@ -4,27 +4,33 @@ from datetime import datetime, timezone
 
 import discord
 
+import news
+
 from formatting import plain_text
 
-MODES = {"classic": "Исходный", "compact": "Компактный", "detail": "Подробный",
+MODES = {"news": "Новостной канал", "classic": "Исходный", "compact": "Компактный", "detail": "Подробный",
          "minimal": "Минималистичный", "embed": "Embed", "custom": "Свой шаблон"}
-FIELDS = {"name": "Имя", "username": "Username", "time": "Время UTC", "id": "ID"}
-DEFAULT = dict(mode="classic", name=True, username=True, time=False, id=False,
+FIELDS = {"source": "Канал", "name": "Имя", "username": "Username", "time": "Время UTC", "id": "ID"}
+EXTRA = {"source": True, **dict.fromkeys(news.OPTIONS, True)}
+DEFAULT = dict(**EXTRA, mode="classic", name=True, username=True, time=False, id=False,
                color="#238A83", template="{name} {username}\n{text}")
 TOKEN = re.compile(r"\{(name|username|time|id|text)\}")
 
 
 def preset(mode):
-    return {**DEFAULT, "mode": mode, "username": mode in ("classic", "detail", "custom"),
+    return {**DEFAULT, "mode": mode, "name": mode != "news", "source": mode != "news",
+            "username": mode in ("classic", "detail", "custom"),
             "time": mode in ("detail", "embed")}
 
 
 def validate(style):
+    if isinstance(style, dict):
+        style = {**EXTRA, **style}
     if not isinstance(style, dict) or style.keys() != DEFAULT.keys():
         raise ValueError("Неполные настройки оформления")
     if not isinstance(style["mode"], str) or style["mode"] not in MODES:
         raise ValueError("Неизвестный стиль")
-    if any(type(style[k]) is not bool for k in FIELDS):
+    if any(type(style[k]) is not bool for k in (*FIELDS, *news.OPTIONS)):
         raise ValueError("Неверные переключатели")
     if not isinstance(style["color"], str) or not re.fullmatch("#[0-9a-fA-F]{6}", style["color"]):
         raise ValueError("Укажите цвет в формате #238A83")
@@ -74,9 +80,17 @@ def render(style, sender, date, body, prefix, webhook=False):
 
 
 def sample(bridge, style):
+    body = "Всем привет!"
+    if style["mode"] == "news":
+        body = "**Новые демонстрации отрядов Ху Тао 🍋**\n\n*Источник: shinokoleaks*"
+        if style["categories"]:
+            body = "**Персонажи**\n" + body
+        if style["source"]:
+            body = "↪ *Переслано от Игровые новости*\n" + body
+        body += "\n🎬 Видео: №1 · №2 · №3 · №4"
     return render(style, (123456789, "Александр", "alex"),
                   datetime(2026, 1, 1, 18, 42, tzinfo=timezone.utc),
-                  "Всем привет!", bridge.cfg.prefix, bridge.cfg.use_webhook)
+                  body, bridge.cfg.prefix, bridge.cfg.use_webhook)
 
 
 def message_args(text, style):
