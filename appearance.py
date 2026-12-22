@@ -11,7 +11,7 @@ from formatting import plain_text
 MODES = {"news": "Новостной канал", "classic": "Исходный", "compact": "Компактный", "detail": "Подробный",
          "minimal": "Минималистичный", "embed": "Embed", "custom": "Свой шаблон"}
 FIELDS = {"source": "Канал", "name": "Имя", "username": "Username", "time": "Время UTC", "id": "ID"}
-EXTRA = {"source": True, **dict.fromkeys(news.OPTIONS, True)}
+EXTRA = {"emoji": True, "source": True, **dict.fromkeys(news.OPTIONS, True)}
 DEFAULT = dict(**EXTRA, mode="classic", name=True, username=True, time=False, id=False,
                color="#238A83", template="{name} {username}\n{text}")
 TOKEN = re.compile(r"\{(name|username|time|id|text)\}")
@@ -30,7 +30,7 @@ def validate(style):
         raise ValueError("Неполные настройки оформления")
     if not isinstance(style["mode"], str) or style["mode"] not in MODES:
         raise ValueError("Неизвестный стиль")
-    if any(type(style[k]) is not bool for k in (*FIELDS, *news.OPTIONS)):
+    if any(type(style[k]) is not bool for k in (*FIELDS, *EXTRA)):
         raise ValueError("Неверные переключатели")
     if not isinstance(style["color"], str) or not re.fullmatch("#[0-9a-fA-F]{6}", style["color"]):
         raise ValueError("Укажите цвет в формате #238A83")
