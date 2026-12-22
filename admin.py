@@ -4,6 +4,8 @@ import time
 
 import discord
 
+import appearance
+
 log = logging.getLogger("bridge.admin")
 OPTIONS = {"two_way": "Ответы в Telegram", "strip_links": "Удаление ссылок",
            "use_webhook": "Вебхуки", "reactions": "Реакции"}
@@ -160,6 +162,11 @@ class Panel(discord.ui.View):
     async def routes(self, interaction, button):
         await self.show(interaction, "Маршруты")
 
+    @discord.ui.button(label="Оформление", row=2)
+    async def appearance_editor(self, interaction, button):
+        view = StyleEditor(self.bridge, self.owner)
+        await interaction.response.send_message(**view.preview(), ephemeral=True)
+
     @discord.ui.button(label="Пауза", style=discord.ButtonStyle.danger)
     async def pause(self, interaction, button):
         action = self.bridge.cmd_resume if self.bridge.state.paused else self.bridge.cmd_pause
@@ -180,3 +187,85 @@ class Panel(discord.ui.View):
     @discord.ui.button(row=1)
     async def reactions(self, interaction, button):
         await self.show(interaction, "Настройки", self.bridge.controls.toggle("reactions", self.owner))
+
+
+class StyleModal(discord.ui.Modal, title="Шаблон и цвет Embed"):
+    template = discord.ui.TextInput(label="Шаблон · {text} обязателен", max_length=500,
+                                    style=discord.TextStyle.paragraph)
+    color = discord.ui.TextInput(label="Цвет Embed · #RRGGBB", max_length=7)
+
+    def __init__(self, editor):
+        super().__init__(timeout=300)
+        self.editor = editor
+        self.template.placeholder = "{name} {username} {time} {id} — {text}"
+        self.template.default = editor.draft["template"]
+        self.color.default = editor.draft["color"]
+
+    async def on_submit(self, interaction):
+        if not await self.editor.interaction_check(interaction):
+            return
+        draft = dict(self.editor.draft, template=self.template.value, color=self.color.value)
+        if draft["template"] != self.editor.draft["template"]:
+            draft["mode"] = "custom"
+        try:
+            self.editor.draft = appearance.validate(draft)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        await self.editor.refresh(interaction)
+
+
+class StyleEditor(discord.ui.View):
+    def __init__(self, bridge, owner):
+        super().__init__(timeout=300)
+        self.bridge = bridge
+        self.owner = owner
+        self.draft = appearance.current(bridge)
+        for key in appearance.FIELDS:
+            button = discord.ui.Button(custom_id=key, row=1)
+
+            async def toggle(interaction, field=key):
+                self.draft[field] = not self.draft[field]
+                await self.refresh(interaction)
+
+            button.callback = toggle
+            self.add_item(button)
+
+    async def interaction_check(self, interaction):
+        if (not self.is_finished() and interaction.user.id == self.owner
+                and trusted(self.bridge, interaction.guild) and interaction.user.guild_permissions.administrator):
+            return True
+        await interaction.response.send_message("Откройте /style с правами администратора.", ephemeral=True)
+        return False
+
+    def preview(self):
+        for child in self.children:
+            if child.custom_id in appearance.FIELDS:
+                enabled = self.draft[child.custom_id]
+                child.label = appearance.FIELDS[child.custom_id] + (" ✓" if enabled else " —")
+                child.style = discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary
+        mode = self.draft["mode"]
+        self.choose.placeholder = appearance.MODES[mode]
+        text = appearance.sample(self.bridge, self.draft)
+        args = appearance.message_args(text, self.draft)
+        return dict(content=args.get("content"), embed=args.get("embed"), view=self,
+                    allowed_mentions=discord.AllowedMentions.none())
+
+    async def refresh(self, interaction):
+        await interaction.response.edit_message(**self.preview())
+
+    @discord.ui.select(row=0, options=[discord.SelectOption(label=v, value=k)
+                                      for k, v in appearance.MODES.items()])
+    async def choose(self, interaction, select):
+        self.draft.update(appearance.preset(select.values[0]), color=self.draft["color"],
+                          template=self.draft["template"])
+        await self.refresh(interaction)
+
+    @discord.ui.button(label="Шаблон и цвет", row=2)
+    async def customize(self, interaction, button):
+        await interaction.response.send_modal(StyleModal(self))
+
+    @discord.ui.button(label="Сохранить", style=discord.ButtonStyle.primary, row=2)
+    async def commit(self, interaction, button):
+        result = appearance.save(self.bridge, self.draft, self.owner)
+        await interaction.response.send_message(result, ephemeral=True)
