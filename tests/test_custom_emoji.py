@@ -119,3 +119,42 @@ def test_diagnostics():
         assert "списка Discord" in cache.last and "0 из 1" in cache.last
         assert msg.text not in cache.last
     asyncio.run(scenario())
+
+
+def test_host_without_child_processes(monkeypatch):
+    def denied(*args, **kwargs):
+        raise PermissionError()
+
+    monkeypatch.setattr("custom_emoji.subprocess.run", denied)
+    source = webp()
+    assert convert(source, small=True) == source
+    assert convert(source).startswith(b"\x89PNG")
+
+    async def scenario():
+        ids = [str(i) for i in range(15)]
+        entities = [entity(i*2, key) for i, key in enumerate(ids)]
+        msg = Obj(text="🍋"*15, entities=entities)
+        thumb = Obj(file_id="thumb", file_size=150, width=100, height=100)
+        stickers = [Obj(file_id="main", file_size=100, custom_emoji_id=k, thumbnail=thumb) for k in ids]
+
+        async def download(key):
+            data = source if key == "thumb" else b"\x1f\x8b"
+            return Obj(download_as_bytearray=AsyncMock(return_value=data))
+
+        bot = Obj(get_custom_emoji_stickers=AsyncMock(return_value=stickers), get_file=download)
+        client = Obj(fetch_application_emojis=AsyncMock(return_value=[]),
+                     create_application_emoji=AsyncMock(return_value="<:tg_1:111>"))
+        bridge = Obj(tg_app=Obj(bot=bot), discord=client)
+        cache = EmojiCache()
+        assert len(await cache.resolve(msg, bridge, {})) == 15
+        assert client.create_application_emoji.await_count == 15
+        for sticker in stickers:
+            sticker.thumbnail = None
+        cache = EmojiCache()
+        assert await cache.resolve(msg, bridge, {}) == {}
+        assert "конвертация TGS: PermissionError ×15" in cache.last
+        bot.get_file = AsyncMock(side_effect=TimeoutError())
+        await cache.resolve(msg, bridge, {})
+        assert "Telegram getFile: TimeoutError ×15" in cache.last
+
+    asyncio.run(scenario())
