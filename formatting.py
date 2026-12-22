@@ -52,7 +52,7 @@ def _etype(entity):
     return str(getattr(entity.type, "value", entity.type))
 
 
-def entities_to_markdown(text, entities, remove_links=True):
+def entities_to_markdown(text, entities, remove_links=True, emojis=None):
     """Переводит текст с сущностями Telegram в разметку Discord.
 
     Смещения Telegram считаются в UTF-16, поэтому работаем с текстом в этой
@@ -71,13 +71,27 @@ def entities_to_markdown(text, entities, remove_links=True):
         e for e in (entities or [])
         if e.length > 0 and e.offset < size
         and (_etype(e) in _WRAP or _etype(e) in _CODE_TYPES or _etype(e) in _QUOTE_TYPES
-             or _etype(e) in ("url", "text_link"))
+             or _etype(e) in ("url", "text_link", "custom_emoji"))
     ]
     ends = [min(e.offset + e.length, size) for e in ents]
     starts_at = {}
+    replacements = {}
     for i, e in enumerate(ents):
-        starts_at.setdefault(e.offset, []).append(i)
-    points = sorted({0, size, *(e.offset for e in ents), *ends})
+        start = e.offset
+        if _etype(e) == "custom_emoji":
+            value = (emojis or {}).get(getattr(e, "custom_emoji_id", None))
+            if value:
+                replacements[(start, ends[i])] = value
+        elif _etype(e) in _WRAP and _etype(e) != "code":
+            # Discord показывает маркеры буквально вокруг одних пробелов.
+            raw = chunk(start, ends[i])
+            visible = raw.strip(" \t\n\r\u200b\ufffc")
+            if not visible or (remove_links and not strip_links(visible).strip()):
+                continue
+            start += raw.index(visible)
+            ends[i] = start + len(visible.encode("utf-16-le")) // 2
+        starts_at.setdefault(start, []).append(i)
+    points = sorted({0, size, *starts_at, *ends})
 
     out = []
     stack = []
@@ -137,6 +151,11 @@ def entities_to_markdown(text, entities, remove_links=True):
         if active & _CODE_TYPES:
             out.append(segment.replace("```", "`​``"))
             continue
+        replacement = replacements.get((point, points[idx + 1]))
+        if replacement:
+            out.append(replacement)
+            continue
+        segment = segment.replace("\ufffc", "").replace("\ufffd", "")
         if remove_links:
             segment = strip_links(segment)
         segment = escape_markdown(segment)
@@ -217,6 +236,12 @@ def split_message(text, limit=DISCORD_MESSAGE_LIMIT):
             cut = text.rfind(" ", 0, limit)
         if cut < limit // 2:
             cut = limit
+        # Никогда не режем Discord-тег приложения посередине.
+        start = text.rfind("<", 0, cut)
+        if start > 0:
+            tag = re.match(r"<a?:tg_\d+:\d+>", text[start:])
+            if tag and start + tag.end() > cut:
+                cut = start
         parts.append(text[:cut].rstrip())
         text = text[cut:].lstrip("\n ")
     if text:

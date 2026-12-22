@@ -37,10 +37,13 @@ def clean(text):
     for line in text.splitlines():
         if line.strip().startswith("```"):
             fenced = not fenced
-        test = re.sub(r"^[^\w]+", "", line.replace("\\", ""))
+        test = re.sub(r"<a?:tg_\d+:\d+>", "", line)
+        test = re.sub(r"^[^\w]+", "", test.replace("\\", ""))
+        if not fenced and lines and re.fullmatch(r"GI\s+News[^\w]*", test, re.I):
+            continue
         if fenced or not AD.match(test):
             lines.append(line)
-    return "\n".join(lines).strip()
+    return re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", "\n".join(lines)).strip()
 
 
 def source_allowed(msg, sources):
@@ -59,6 +62,9 @@ def fingerprint(messages, channel, strip_ads):
         if strip_ads:
             text = clean(text)
         parts.append(" ".join(text.casefold().split()))
+        # Одинаковые базовые символы могут обозначать разных персонажей.
+        entities = msg.entities if msg.text else msg.caption_entities
+        parts.extend(e.custom_emoji_id for e in entities if e.custom_emoji_id)
         attachment = msg.effective_attachment
         if isinstance(attachment, (tuple, list)):
             attachment = attachment[-1] if attachment else None

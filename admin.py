@@ -241,7 +241,7 @@ class StyleEditor(discord.ui.View):
         return False
 
     def preview(self):
-        labels = {**appearance.FIELDS, **news.OPTIONS}
+        labels = {**appearance.FIELDS, **news.OPTIONS, "emoji": "Эмодзи TG"}
         for child in self.children:
             if child.custom_id in labels:
                 child.disabled = child.custom_id in news.OPTIONS and self.draft["mode"] != "news"
@@ -263,6 +263,11 @@ class StyleEditor(discord.ui.View):
     async def choose(self, interaction, select):
         self.draft.update(appearance.preset(select.values[0]), color=self.draft["color"],
                           template=self.draft["template"])
+        await self.refresh(interaction)
+
+    @discord.ui.button(label="Эмодзи TG", custom_id="emoji", row=2)
+    async def toggle_emoji(self, interaction, button):
+        self.draft["emoji"] = not self.draft["emoji"]
         await self.refresh(interaction)
 
     @discord.ui.button(label="Шаблон и цвет", row=2)

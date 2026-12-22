@@ -23,6 +23,7 @@ from telegram.request import HTTPXRequest
 import appearance
 import news
 from admin import Controls, Panel, StyleEditor, card, trusted
+from custom_emoji import EmojiCache
 from config import ConfigError, load_config
 from formatting import (
     collect_urls,
@@ -167,10 +168,10 @@ def forward_name(origin):
     return getattr(origin, "sender_user_name", None) or "скрытый пользователь"
 
 
-def message_body(msg, remove_links):
+def message_body(msg, remove_links, emojis=None):
     text = msg.text or msg.caption or ""
     entities = msg.entities if msg.text else msg.caption_entities
-    return entities_to_markdown(text, entities, remove_links=remove_links)
+    return entities_to_markdown(text, entities, remove_links=remove_links, emojis=emojis)
 
 
 class RateLimiter:
@@ -206,6 +207,7 @@ class Bridge:
         self.cfg = cfg
         self.state = open_state(cfg.state_file, cfg.storage_backend,
                                 banned=cfg.banned_users, ignore_words=cfg.ignore_words)
+        self.emoji_cache = EmojiCache()
         self.controls = Controls(cfg, self.state)
         self.delivery = DeliveryQueue(self.state, on_failure=self.delivery_failed)
         self.rate = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window)
@@ -413,7 +415,7 @@ class Bridge:
         quoted = snippet(quoted) or "[медиа]"
         return f"> ↪ **{plain_text(name)}**: {plain_text(quoted, self.cfg.strip_links)}"
 
-    def build_content(self, msg, *, with_header, with_quote, body_msg=None, notes=(), style=None):
+    def build_content(self, msg, *, with_header, with_quote, body_msg=None, notes=(), style=None, emojis=None):
         parts = []
         fwd = forward_name(msg.forward_origin)
         style = style or appearance.current(self)
@@ -424,7 +426,7 @@ class Bridge:
             quote = self.reply_quote(msg)
             if quote:
                 parts.append(quote)
-        body = message_body(body_msg or msg, self.cfg.strip_links)
+        body = message_body(body_msg or msg, self.cfg.strip_links, emojis)
         if is_news and style["clean"]:
             body = news.clean(body or "")
         if body:
@@ -686,7 +688,9 @@ class Bridge:
             skipped = len(notes)
         webhook = await self.get_webhook(channel) if self.cfg.use_webhook else None
         webhook_mode = webhook is not None
-        content = self.build_content(first, with_header=not webhook_mode,
+        # Эмодзи приложения доступны при отправке самим приложением.
+        emojis = {} if webhook_mode else await self.emoji_cache.resolve(body_msg, self, style)
+        content = self.build_content(first, emojis=emojis, with_header=not webhook_mode,
                                      with_quote=reference is None,
                                      body_msg=body_msg, notes=notes, style=style)
         if not content and not files and view:
@@ -757,7 +761,8 @@ class Bridge:
             return
 
         style = {**appearance.DEFAULT, **entry.get("appearance", {})}
-        content = self.build_content(msg, style=style, with_header=not entry.get("wh"),
+        emojis = {} if entry.get("wh") else await self.emoji_cache.resolve(msg, self, style)
+        content = self.build_content(msg, style=style, emojis=emojis, with_header=not entry.get("wh"),
                                      with_quote=not entry.get("ref"),
                                      notes=entry.get("notes", []))
         chunks = split_message(content) or ["​"]
