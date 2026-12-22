@@ -14,6 +14,28 @@
 <canvas id="chart" height="210" aria-label="Пересылки за неделю"></canvas>
 <details><summary>Числа по дням</summary><div id="days"></div></details></section>
 <section><h2>Пересылка</h2><div id="options"></div></section>
+<section class="appearance">
+<div class="line"><h2>Оформление сообщений</h2><small>TELEGRAM → DISCORD</small></div>
+<div class="style-grid">
+<form id="designer">
+<label>Стиль<select name="mode">
+<option value="classic">Исходный</option><option value="compact">Компактный</option>
+<option value="detail">Подробный</option><option value="minimal">Минималистичный</option>
+<option value="embed">Embed</option><option value="custom">Свой шаблон</option></select></label>
+<div class="flags">
+<label><input name="name" type="checkbox"> Имя</label>
+<label><input name="username" type="checkbox"> Username</label>
+<label><input name="time" type="checkbox"> Время UTC</label>
+<label><input name="id" type="checkbox"> ID</label>
+</div>
+<label id="pick">Цвет Embed <input name="color" type="color"></label>
+<label id="custom">Шаблон<textarea name="template" maxlength="500" rows="4"></textarea>
+<span>Используйте {text} один раз. Доступны {name}, {username}, {id}, {time}.</span></label>
+<div class="line"><button class="accent">Сохранить</button><button type="button" id="undo">Отменить</button></div>
+</form>
+<div><h3>Предпросмотр</h3><div id="example"></div>
+<p id="styleNote"></p><small>ПРИМЕР • НЕ ОТПРАВЛЯЕТСЯ В КАНАЛ</small></div>
+</div></section>
 <section><h2>Маршруты</h2><div id="routes"></div>
 <form data-action="route"><input name="chat" placeholder="ID группы Telegram" required><input name="channel" placeholder="ID канала Discord" required><button>Назначить</button></form></section>
 <section><h2>Модерация</h2><div id="users"></div>

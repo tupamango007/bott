@@ -20,7 +20,8 @@ from telegram.error import BadRequest, InvalidToken, NetworkError, TelegramError
 from telegram.ext import MessageReactionHandler, Application, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
-from admin import Controls, Panel, card, trusted
+import appearance
+from admin import Controls, Panel, StyleEditor, card, trusted
 from config import ConfigError, load_config
 from formatting import (
     collect_urls,
@@ -381,17 +382,10 @@ class Bridge:
                 pass
         return False
 
-    def header(self, msg):
+    def webhook_username(self, msg, style):
         _, name, username = sender_of(msg)
-        line = f"{self.cfg.prefix}**{plain_text(name) or 'Без имени'}**"
-        if username:
-            line += f" (@{plain_text(username, False)})"
-        return line
-
-    def webhook_username(self, msg):
-        _, name, username = sender_of(msg)
-        name = plain_text(name).replace("\\", "") or "Telegram"
-        if username:
+        name = plain_text(name).replace("\\", "") if style["name"] else ""
+        if username and style["username"]:
             name += f" (@{username})"
         # Discord запрещает слова discord/clyde в имени вебхука
         for bad in ("discord", "Discord", "DISCORD", "clyde", "Clyde"):
@@ -418,10 +412,8 @@ class Bridge:
         quoted = snippet(quoted) or "[медиа]"
         return f"> ↪ **{plain_text(name)}**: {plain_text(quoted, self.cfg.strip_links)}"
 
-    def build_content(self, msg, *, with_header, with_quote, body_msg=None, notes=()):
+    def build_content(self, msg, *, with_header, with_quote, body_msg=None, notes=(), style=None):
         parts = []
-        if with_header:
-            parts.append(self.header(msg))
         fwd = forward_name(msg.forward_origin)
         if fwd:
             parts.append(f"↪ *Переслано от {plain_text(fwd)}*")
@@ -436,7 +428,8 @@ class Bridge:
         if special:
             parts.append(special)
         parts.extend(notes)
-        return "\n".join(parts)
+        return appearance.render(style or appearance.current(self), sender_of(msg), msg.date,
+                                 "\n".join(parts), self.cfg.prefix, not with_header)
 
     def file_limit(self, channel):
         guild = getattr(channel, "guild", None)
@@ -515,7 +508,7 @@ class Bridge:
         self.webhooks[channel.id] = webhook
         return webhook
 
-    async def deliver(self, channel, content, files, *, reference=None, username=None, on_first=None):
+    async def deliver(self, channel, content, files, *, reference=None, username=None, on_first=None, style=None, webhook=None):
         """Отправляет текст и файлы в Discord, возвращает (первое сообщение, через вебхук?)."""
         chunks = split_message(content)
         batches = self.batch_files(files, self.file_limit(channel))
@@ -527,14 +520,13 @@ class Bridge:
                 plan.append([None, batches[0]])
             plan.extend([None, b] for b in batches[1:])
 
-        webhook = await self.get_webhook(channel) if self.cfg.use_webhook else None
         first = None
         for i, (text, batch) in enumerate(plan):
             if i < self.delivery.progress:
                 continue
             kwargs = {"allowed_mentions": NO_MENTIONS}
             if text:
-                kwargs["content"] = text
+                kwargs.update(appearance.message_args(text, style or appearance.DEFAULT))
             if batch:
                 kwargs["files"] = [discord.File(io.BytesIO(data), filename=name) for name, data in batch]
             if webhook:
@@ -622,22 +614,31 @@ class Bridge:
         body_msg = next((m for m in msgs if m.text or m.caption), first)
         files, notes = await self.collect_files(msgs, channel)
         reference = self.reference_for(first)
-        webhook_mode = self.cfg.use_webhook and isinstance(channel, discord.TextChannel)
+        style = appearance.current(self)
+        if self.delivery.active is not None:
+            style = self.delivery.active.setdefault("appearance", style)
+        webhook = await self.get_webhook(channel) if self.cfg.use_webhook else None
+        webhook_mode = webhook is not None
         content = self.build_content(first, with_header=not webhook_mode,
                                      with_quote=reference is None,
-                                     body_msg=body_msg, notes=notes)
+                                     body_msg=body_msg, notes=notes, style=style)
         if not content and not files:
             log.info("Пустое сообщение без поддерживаемого содержимого — пропускаем")
             return
 
+        # Храним только отличия, чтобы не копировать неиспользуемый шаблон в каждую связь.
+        overrides = {k: v for k, v in style.items() if v != appearance.DEFAULT[k]
+                     and (k != "template" or style["mode"] == "custom")}
+
         def record_first(sent, via_webhook):
             for m in msgs:
                 self.state.link(m.chat.id, m.message_id, channel.id, sent.id,
-                                topic=self.topic(m), wh=via_webhook, ref=reference is not None,
+                                appearance=overrides, topic=self.topic(m), wh=via_webhook, ref=reference is not None,
                                 notes=notes, body=m is body_msg)
 
         sent, _ = await self.deliver(channel, content, files, reference=reference,
-                                     username=self.webhook_username(first), on_first=record_first)
+                                     username=self.webhook_username(first, style) if webhook_mode else None,
+                                     on_first=record_first, style=style, webhook=webhook)
         if sent or self.delivery.progress:
             self.state.inc("files_processed", len(files))
             self.state.inc("files_skipped", len(notes))
@@ -682,15 +683,16 @@ class Bridge:
             self.state.inc("blocked")
             return
 
-        content = self.build_content(msg, with_header=not entry.get("wh"),
+        style = {**appearance.DEFAULT, **entry.get("appearance", {})}
+        content = self.build_content(msg, style=style, with_header=not entry.get("wh"),
                                      with_quote=not entry.get("ref"),
                                      notes=entry.get("notes", []))
         chunks = split_message(content) or ["​"]
+        kwargs = appearance.message_args(chunks[0], style)
         if webhook:
-            await webhook.edit_message(entry["m"], content=chunks[0], allowed_mentions=NO_MENTIONS)
+            await webhook.edit_message(entry["m"], allowed_mentions=NO_MENTIONS, **kwargs)
         else:
-            await channel.get_partial_message(entry["m"]).edit(content=chunks[0],
-                                                               allowed_mentions=NO_MENTIONS)
+            await channel.get_partial_message(entry["m"]).edit(allowed_mentions=NO_MENTIONS, **kwargs)
         self.state.inc("edits_synced")
 
     async def on_tg_error(self, update, context: ContextTypes.DEFAULT_TYPE):
@@ -1098,6 +1100,7 @@ class AdminCog(commands.Cog):
         prefix = ctx.clean_prefix if ctx.interaction is None else "/"
         text = self.bridge.help_text(prefix) + (
             f"\n{prefix}panel / {prefix}settings — панель и настройки"
+            f"\n{prefix}style — оформление сообщений"
             f"\n{prefix}routes / {prefix}route / {prefix}unroute — маршруты"
             f"\n{prefix}mutelist — временные ограничения")
         await ctx.send(embed=discord.Embed(title="Управление мостом", description=text, color=0x238A83),
@@ -1111,6 +1114,12 @@ class AdminCog(commands.Cog):
     async def panel(self, ctx):
         await ctx.send(embed=card(self.bridge, "Панель управления"),
                        view=Panel(self.bridge, ctx.author.id), ephemeral=True)
+
+    @commands.hybrid_command(name="style", description="Предпросмотр и оформление сообщений Telegram")
+    @admin_only()
+    async def style(self, ctx):
+        view = StyleEditor(self.bridge, ctx.author.id)
+        await ctx.send(**view.preview(), ephemeral=True)
 
     @commands.hybrid_command(name="settings", description="Настроить пересылку без перезапуска")
     @admin_only()

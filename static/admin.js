@@ -49,6 +49,7 @@ function chart(days) {
 }
 function render(data) {
   latest = data;
+  if (!designerReady) resetDesigner();
   el("login").hidden = true; el("app").hidden = el("logout").hidden = false;
   const h = data.health, s = data.stats;
   el("pause").textContent = h.paused ? "Возобновить" : "На паузу";
@@ -117,3 +118,62 @@ for (const form of document.querySelectorAll("form[data-action]")) {
 el("mode").onclick = () => { failures = !failures; render(latest); };
 window.onresize = () => { if (latest) render(latest); };
 setInterval(() => { if (latest && !document.hidden) update(); },15000);
+
+const designer = el("designer"), fields = designer.elements;
+let designerReady = false, previewTimer, revision = 0;
+function resetDesigner() {
+  for (const [key,value] of Object.entries(latest.appearance)) {
+    const field = fields.namedItem(key);
+    if (typeof value === "boolean") field.checked = value;
+    else field.value = value;
+  }
+  designerReady = true;
+  preview();
+}
+function draft() {
+  return Object.fromEntries([...fields].filter(f => f.name).map(f =>
+    [f.name, f.type === "checkbox" ? f.checked : f.value]));
+}
+function preview() {
+  const value = draft(), ticket = ++revision;
+  el("custom").hidden = value.mode !== "custom";
+  el("pick").hidden = value.mode !== "embed";
+  designer.querySelector(".accent").disabled = true;
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(async () => {
+    try {
+      const result = await request({action:"preview",value});
+      if (ticket !== revision) return;
+      const example = el("example");
+      example.classList.toggle("embed", value.mode === "embed");
+      example.style.borderLeftColor = value.color;
+      example.replaceChildren();
+      for (const part of result.text.split(/(\*\*[^*]+\*\*)/g)) {
+        if (part.startsWith("**") && part.endsWith("**")) example.append(node("strong",part.slice(2,-2)));
+        else example.append(document.createTextNode(part));
+      }
+      el("styleNote").textContent = latest.settings.use_webhook ?
+        "Для вебхука имя и username отображаются в подписи отправителя." : "Время сообщения указано в UTC.";
+      designer.querySelector(".accent").disabled = false;
+    } catch (error) {
+      if (ticket === revision) el("styleNote").textContent = "Проверьте шаблон и подключение. Нужен ровно один {text}.";
+    }
+  },180);
+}
+designer.oninput = event => {
+  if (event.target.name === "mode") {
+    const mode = event.target.value;
+    for (const key of ["name","username","time","id"]) {
+      fields.namedItem(key).checked = key === "name" ||
+        (key === "username" && ["classic","detail","custom"].includes(mode)) ||
+        (key === "time" && ["detail","embed"].includes(mode));
+    }
+    if (mode !== "custom") fields.namedItem("template").value = latest.appearance.template;
+  }
+  preview();
+};
+designer.onsubmit = event => {
+  event.preventDefault();
+  update({action:"appearance",value:draft()});
+};
+el("undo").onclick = resetDesigner;

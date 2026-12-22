@@ -5,6 +5,7 @@ from concurrent.futures import TimeoutError
 from datetime import datetime, timedelta, timezone
 
 import discord
+import appearance
 from flask import abort, jsonify, render_template, request
 
 from admin import OPTIONS, trusted
@@ -13,7 +14,7 @@ from admin import OPTIONS, trusted
 def snapshot(b):
     today = datetime.now(timezone.utc).date()
     days = [(today - timedelta(days=i)).isoformat() for i in reversed(range(7))]
-    return dict(health=b.health(), stats=b.state.stats.copy(),
+    return dict(appearance=appearance.current(b), health=b.health(), stats=b.state.stats.copy(),
                 daily=[dict(day=d, **b.state.daily.get(d, {})) for d in days],
                 settings={k: getattr(b.cfg, k) for k in OPTIONS},
                 routes=[[str(k), str(v)] for k, v in b.cfg.routes.items()],
@@ -38,6 +39,11 @@ async def execute(b, data):
         raise ValueError
     action = data.get("action")
     value = data.get("value")
+    if action in ("preview", "appearance"):
+        style = appearance.validate(value)
+        if action == "preview":
+            return {"text": appearance.sample(b, style)}
+        return appearance.save(b, style, "web")
     if action == "pause" and type(value) is bool:
         if b.state.paused != value:
             (b.cmd_pause if value else b.cmd_resume)("Web")
