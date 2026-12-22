@@ -5,6 +5,7 @@ import time
 import discord
 
 import appearance
+import news
 
 log = logging.getLogger("bridge.admin")
 OPTIONS = {"two_way": "Ответы в Telegram", "strip_links": "Удаление ссылок",
@@ -221,8 +222,9 @@ class StyleEditor(discord.ui.View):
         self.bridge = bridge
         self.owner = owner
         self.draft = appearance.current(bridge)
-        for key in appearance.FIELDS:
-            button = discord.ui.Button(custom_id=key, row=1)
+        for index, key in enumerate((*appearance.FIELDS, *news.OPTIONS)):
+            row = 1 if index < 5 else 3 + (index - 5) // 4
+            button = discord.ui.Button(custom_id=key, row=row)
 
             async def toggle(interaction, field=key):
                 self.draft[field] = not self.draft[field]
@@ -239,10 +241,12 @@ class StyleEditor(discord.ui.View):
         return False
 
     def preview(self):
+        labels = {**appearance.FIELDS, **news.OPTIONS}
         for child in self.children:
-            if child.custom_id in appearance.FIELDS:
+            if child.custom_id in labels:
+                child.disabled = child.custom_id in news.OPTIONS and self.draft["mode"] != "news"
                 enabled = self.draft[child.custom_id]
-                child.label = appearance.FIELDS[child.custom_id] + (" ✓" if enabled else " —")
+                child.label = labels[child.custom_id] + (" ✓" if enabled else " —")
                 child.style = discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary
         mode = self.draft["mode"]
         self.choose.placeholder = appearance.MODES[mode]

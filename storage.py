@@ -38,6 +38,7 @@ class State:
         self.banned = set(banned)
         self.ignore_words = list(ignore_words)
         self.paused = False
+        self.news_seen = {}
         self.daily = {}
         self.stats = dict(DEFAULT_STATS)
         self.tg_to_dc = {}
@@ -75,6 +76,7 @@ class State:
         if "ignore_words" in data:
             self.ignore_words = list(data["ignore_words"])
         self.paused = bool(data.get("paused", False))
+        self.news_seen = dict(data.get("news_seen", {}))
         self.daily = dict(data.get("daily", {}))
         self.stats.update({k: int(v) for k, v in data.get("stats", {}).items()})
         self.tg_to_dc = dict(data.get("tg_to_dc", {}))
@@ -91,6 +93,7 @@ class State:
             "paused": self.paused,
             "stats": self.stats,
             "daily": self.daily,
+            "news_seen": self.news_seen,
             "tg_to_dc": self.tg_to_dc,
             "dc_to_tg": self.dc_to_tg,
         }

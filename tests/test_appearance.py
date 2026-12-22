@@ -32,7 +32,7 @@ def test_styles(tmp_path):
     b = bridge(tmp_path)
     for mode in appearance.MODES:
         style = appearance.preset(mode)
-        assert "Всем привет!" in appearance.sample(b, style)
+        assert ("Ху Тао" if mode == "news" else "Всем привет!") in appearance.sample(b, style)
     style = dict(appearance.preset("custom"), template="{id}/{time}/{text}", id=True, time=True)
     assert b.build_content(message("{name}"), with_header=True, with_quote=False,
                            style=style).endswith("UTC/{name}")

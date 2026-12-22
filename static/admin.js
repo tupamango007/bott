@@ -136,6 +136,7 @@ function draft() {
 }
 function preview() {
   const value = draft(), ticket = ++revision;
+  el("newsFlags").hidden = value.mode !== "news";
   el("custom").hidden = value.mode !== "custom";
   el("pick").hidden = value.mode !== "embed";
   designer.querySelector(".accent").disabled = true;
@@ -163,8 +164,8 @@ function preview() {
 designer.oninput = event => {
   if (event.target.name === "mode") {
     const mode = event.target.value;
-    for (const key of ["name","username","time","id"]) {
-      fields.namedItem(key).checked = key === "name" ||
+    for (const key of ["name","username","time","id","source"]) {
+      fields.namedItem(key).checked = (["name","source"].includes(key) && mode !== "news") ||
         (key === "username" && ["classic","detail","custom"].includes(mode)) ||
         (key === "time" && ["detail","embed"].includes(mode));
     }

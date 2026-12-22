@@ -21,6 +21,7 @@ from telegram.ext import MessageReactionHandler, Application, CommandHandler, Co
 from telegram.request import HTTPXRequest
 
 import appearance
+import news
 from admin import Controls, Panel, StyleEditor, card, trusted
 from config import ConfigError, load_config
 from formatting import (
@@ -130,11 +131,6 @@ def chat_link_id(chat_id):
 
 def original_link(msg):
     """Ссылка на сообщение (если чат публичный или супергруппа) или на оригинал пересланного."""
-    try:
-        if msg.link:
-            return msg.link
-    except (AttributeError, TelegramError):
-        pass
     origin = msg.forward_origin
     chat = getattr(origin, "chat", None)
     message_id = getattr(origin, "message_id", None)
@@ -142,6 +138,11 @@ def original_link(msg):
         if chat.username:
             return f"https://t.me/{chat.username}/{message_id}"
         return f"https://t.me/c/{chat_link_id(chat.id)}/{message_id}"
+    try:
+        if msg.link:
+            return msg.link
+    except (AttributeError, TelegramError):
+        pass
     return None
 
 
@@ -415,20 +416,26 @@ class Bridge:
     def build_content(self, msg, *, with_header, with_quote, body_msg=None, notes=(), style=None):
         parts = []
         fwd = forward_name(msg.forward_origin)
-        if fwd:
+        style = style or appearance.current(self)
+        is_news = style["mode"] == "news"
+        if fwd and style.get("source", True):
             parts.append(f"↪ *Переслано от {plain_text(fwd)}*")
         if with_quote:
             quote = self.reply_quote(msg)
             if quote:
                 parts.append(quote)
         body = message_body(body_msg or msg, self.cfg.strip_links)
+        if is_news and style["clean"]:
+            body = news.clean(body or "")
         if body:
+            if is_news and style["categories"]:
+                parts.append(f"**{news.category(body)}**")
             parts.append(body)
         special = describe_special(body_msg or msg)
         if special:
             parts.append(special)
         parts.extend(notes)
-        return appearance.render(style or appearance.current(self), sender_of(msg), msg.date,
+        return appearance.render(style, sender_of(msg), msg.date,
                                  "\n".join(parts), self.cfg.prefix, not with_header)
 
     def file_limit(self, channel):
@@ -475,6 +482,47 @@ class Bridge:
                 files.append((media.filename, data))
         return files, notes
 
+    async def news_files(self, msgs, channel, style, spoiler):
+        files, notes, videos = [], [], []
+        limit = self.file_limit(channel)
+        bot = self.tg_app.bot
+        skipped = 0
+        for msg in msgs:
+            media = extract_media(msg)
+            if not media:
+                continue
+            video = msg.video
+            compress = video and style["compress"] and limit < TELEGRAM_DOWNLOAD_LIMIT
+            data = await self.download(bot, media, TELEGRAM_DOWNLOAD_LIMIT if compress else limit)
+            filename = media.filename
+            if data and len(data) > limit:
+                data = await asyncio.to_thread(news.compress, data, video.duration, limit)
+                filename = f"video_{msg.message_id}.mp4"
+            if data is not None:
+                files.append((filename, data))
+                continue
+            skipped += 1
+            if not video:
+                notes.append(self.skipped_note(msg, media, limit))
+                continue
+            videos.append((len(videos)+1, original_link(msg)))
+            if style["previews"] and video.thumbnail:
+                thumb = video.thumbnail
+                try:
+                    data = await self.download(bot, Media("превью", thumb.file_id, "",
+                                                         thumb.file_size or 0), limit)
+                    if data:
+                        files.append((f"preview_{len(videos)}.jpg", data))
+                except TelegramError:
+                    log.warning("Миниатюра видео недоступна")
+        missing = [f"№{i}" for i, url in videos if not url]
+        if missing:
+            notes.append("🎬 Нет ссылки на видео " + ", ".join(missing))
+        if spoiler:
+            files = [("SPOILER_" + name, data) for name, data in files]
+        original = original_link(msgs[0]) if style["original"] else None
+        return files, notes, news.links(videos, original), skipped
+
     @staticmethod
     def batch_files(files, limit):
         """Делит файлы на пачки: не больше 10 штук и не больше лимита по размеру."""
@@ -508,7 +556,7 @@ class Bridge:
         self.webhooks[channel.id] = webhook
         return webhook
 
-    async def deliver(self, channel, content, files, *, reference=None, username=None, on_first=None, style=None, webhook=None):
+    async def deliver(self, channel, content, files, *, reference=None, username=None, on_first=None, style=None, webhook=None, view=None):
         """Отправляет текст и файлы в Discord, возвращает (первое сообщение, через вебхук?)."""
         chunks = split_message(content)
         batches = self.batch_files(files, self.file_limit(channel))
@@ -525,6 +573,8 @@ class Bridge:
             if i < self.delivery.progress:
                 continue
             kwargs = {"allowed_mentions": NO_MENTIONS}
+            if i == 0 and view:
+                kwargs["view"] = view
             if text:
                 kwargs.update(appearance.message_args(text, style or appearance.DEFAULT))
             if batch:
@@ -612,16 +662,35 @@ class Bridge:
             raise LookupError("Канал Discord недоступен")
 
         body_msg = next((m for m in msgs if m.text or m.caption), first)
-        files, notes = await self.collect_files(msgs, channel)
         reference = self.reference_for(first)
         style = appearance.current(self)
         if self.delivery.active is not None:
             style = self.delivery.active.setdefault("appearance", style)
+        key = view = None
+        is_news = style["mode"] == "news"
+        if is_news:
+            if not all(news.source_allowed(m, self.cfg.news_sources) for m in msgs):
+                self.state.inc("blocked")
+                return
+            if style["dedup"]:
+                key = news.fingerprint(msgs, channel_id, style["clean"])
+                if key and not self.delivery.progress and time.time() - self.state.news_seen.get(key, 0) < 86400:
+                    self.state.inc("duplicates")
+                    return
+            text = body_msg.text or body_msg.caption or ""
+            spoiler = any(m.has_media_spoiler for m in msgs) or (
+                style["spoilers"] and news.category(text) == "Утечки")
+            files, notes, view, skipped = await self.news_files(msgs, channel, style, spoiler)
+        else:
+            files, notes = await self.collect_files(msgs, channel)
+            skipped = len(notes)
         webhook = await self.get_webhook(channel) if self.cfg.use_webhook else None
         webhook_mode = webhook is not None
         content = self.build_content(first, with_header=not webhook_mode,
                                      with_quote=reference is None,
                                      body_msg=body_msg, notes=notes, style=style)
+        if not content and not files and view:
+            content = "🎬 Видео" if any(m.video for m in msgs) else ""
         if not content and not files:
             log.info("Пустое сообщение без поддерживаемого содержимого — пропускаем")
             return
@@ -631,6 +700,8 @@ class Bridge:
                      and (k != "template" or style["mode"] == "custom")}
 
         def record_first(sent, via_webhook):
+            if key:
+                news.remember(self.state, key)
             for m in msgs:
                 self.state.link(m.chat.id, m.message_id, channel.id, sent.id,
                                 appearance=overrides, topic=self.topic(m), wh=via_webhook, ref=reference is not None,
@@ -638,10 +709,12 @@ class Bridge:
 
         sent, _ = await self.deliver(channel, content, files, reference=reference,
                                      username=self.webhook_username(first, style) if webhook_mode else None,
-                                     on_first=record_first, style=style, webhook=webhook)
+                                     on_first=record_first, style=style, webhook=webhook, view=view)
+        if sent and is_news and style["votes"]:
+            self.spawn(news.vote(sent))
         if sent or self.delivery.progress:
             self.state.inc("files_processed", len(files))
-            self.state.inc("files_skipped", len(notes))
+            self.state.inc("files_skipped", skipped)
             self.state.inc("messages_processed", len(msgs))
 
     async def on_tg_edit(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
