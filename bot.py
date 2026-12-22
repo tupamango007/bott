@@ -689,7 +689,7 @@ class Bridge:
         webhook = await self.get_webhook(channel) if self.cfg.use_webhook else None
         webhook_mode = webhook is not None
         # Эмодзи приложения доступны при отправке самим приложением.
-        emojis = {} if webhook_mode else await self.emoji_cache.resolve(body_msg, self, style)
+        emojis = await self.emoji_cache.resolve(body_msg, self, style, webhook=webhook_mode)
         content = self.build_content(first, emojis=emojis, with_header=not webhook_mode,
                                      with_quote=reference is None,
                                      body_msg=body_msg, notes=notes, style=style)
@@ -761,7 +761,7 @@ class Bridge:
             return
 
         style = {**appearance.DEFAULT, **entry.get("appearance", {})}
-        emojis = {} if entry.get("wh") else await self.emoji_cache.resolve(msg, self, style)
+        emojis = await self.emoji_cache.resolve(msg, self, style, webhook=entry.get("wh"))
         content = self.build_content(msg, style=style, emojis=emojis, with_header=not entry.get("wh"),
                                      with_quote=not entry.get("ref"),
                                      notes=entry.get("notes", []))
@@ -905,6 +905,7 @@ class Bridge:
             f"Discord: {'✅' if self.discord.is_ready() else '❌'}{ping}",
             f"Telegram: {'✅' if self.telegram_ready else '❌'}",
             f"Аптайм: {format_duration(time.time() - self.started_at)}",
+            f"Эмодзи последнего сообщения: {self.emoji_cache.last}",
             f"Режим отправки: {'вебхук' if self.cfg.use_webhook else 'от имени бота'}",
             f"Discord → Telegram: {'включено' if self.cfg.two_way else 'выключено'}",
             f"Маршрутов: {len(self.cfg.routes)}, в чёрном списке: {len(self.state.banned)}, "
