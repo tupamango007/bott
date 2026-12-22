@@ -103,3 +103,19 @@ def test_forward_and_edit(tmp_path):
         await b.apply_edit(msg("🍋 правка"))
         assert "<:tg_123:333> правка" in edit.await_args.kwargs["content"]
     asyncio.run(scenario())
+
+
+def test_diagnostics():
+    async def scenario():
+        cache = EmojiCache()
+        msg = Obj(text="🍋", entities=[])
+        await cache.resolve(msg, None, {})
+        assert "не передал ID" in cache.last
+        msg.entities = [entity(0, "123")]
+        await cache.resolve(msg, None, {}, webhook=True)
+        assert "вебхук" in cache.last
+        client = Obj(fetch_application_emojis=AsyncMock(side_effect=TimeoutError()))
+        await cache.resolve(msg, Obj(discord=client), {})
+        assert "списка Discord" in cache.last and "0 из 1" in cache.last
+        assert msg.text not in cache.last
+    asyncio.run(scenario())
