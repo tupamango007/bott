@@ -1,5 +1,6 @@
 """Кэш эмодзи приложения Discord по стабильным идентификаторам Telegram."""
 import asyncio
+from collections import Counter
 import logging
 from pathlib import Path
 import re
@@ -11,20 +12,30 @@ log = logging.getLogger("bridge.emoji")
 LIMIT = 256 * 1024
 
 
-def convert(data):
+def convert(data, small=False):
+    """Статические изображения не требуют запуска дочернего Python."""
+    webp = data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+    direct = webp or data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a"))
+    if direct and len(data) <= LIMIT and small:
+        return data
     if data.startswith(b"\x1aE\xdf\xa3"):
         cmd = ["ffmpeg", "-v", "error", "-protocol_whitelist", "pipe", "-threads", "1",
                "-f", "matroska", "-i", "pipe:0", "-t", "3", "-vf", "fps=12,scale=80:80",
                "-f", "gif", "pipe:1"]
-    else:
+    elif data.startswith(b"\x1f\x8b"):
         cmd = [sys.executable, str(Path(__file__).with_name("emoji_image.py"))]
-    try:
-        result = subprocess.run(cmd, input=data, capture_output=True, timeout=5, check=True).stdout
-        if result.startswith((b"GIF8", b"\x89PNG")) and len(result) <= LIMIT:
-            return result
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
+    else:
+        try:
+            from emoji_image import convert as resize
+            return resize(data)
+        except (ImportError, OSError):
+            if direct and len(data) <= LIMIT:
+                return data
+            raise
+    result = subprocess.run(cmd, input=data, capture_output=True, timeout=5, check=True).stdout
+    if not result.startswith((b"GIF8", b"\x89PNG")) or len(result) > LIMIT:
+        raise ValueError("invalid output")
+    return result
 
 
 class EmojiCache:
@@ -39,19 +50,34 @@ class EmojiCache:
         self.last = reason
         log.info("Эмодзи TG — %s", reason)
 
-    async def image(self, bot, sticker):
+    async def image(self, bot, sticker, failures):
         for file in (sticker, sticker.thumbnail):
-            if not file or (file.file_size or 0) > 1024 * 1024:
+            if not file:
                 continue
+            if (file.file_size or 0) > 1024 * 1024:
+                failures["файл > 1 МБ"] += 1
+                continue
+            self.stage = "Telegram getFile"
             try:
                 remote = await bot.get_file(file.file_id)
-                data = await remote.download_as_bytearray()
-                if len(data) <= 1024 * 1024:
-                    result = await asyncio.to_thread(convert, bytes(data))
-                    if result:
-                        return result
+                self.stage = "скачивание Telegram"
+                data = bytes(await remote.download_as_bytearray())
+                if not data or len(data) > 1024 * 1024:
+                    failures["пустой файл" if not data else "файл > 1 МБ"] += 1
+                    continue
+                kind = "TGS" if data.startswith(b"\x1f\x8b") else (
+                    "WebM" if data.startswith(b"\x1aE\xdf\xa3") else "изображение")
+                self.stage = "конвертация " + kind
+                small = all(0 < (getattr(file, k, 0) or 0) <= 128 for k in ("width", "height"))
+                return await asyncio.to_thread(convert, data, small)
             except Exception as exc:
-                log.warning("Эмодзи Telegram недоступен: %s", type(exc).__name__)
+                reason = f"{self.stage}: {type(exc).__name__}"
+                if isinstance(exc, subprocess.CalledProcessError):
+                    reason += f" (код {exc.returncode})"
+                    for module in (b"PIL", b"rlottie_python"):
+                        if b"No module named '" + module + b"'" in (exc.stderr or b""):
+                            reason += f" — нет {module.decode()}"
+                failures[reason] += 1
         return None
 
     async def resolve(self, msg, bridge, style, *, webhook=False):
@@ -98,21 +124,19 @@ class EmojiCache:
         bot = bridge.tg_app.bot
         self.stage = "получение стикеров Telegram"
         stickers = await bot.get_custom_emoji_stickers(custom_emoji_ids=missing)
-        failures = 0
+        failures = Counter()
         for sticker in stickers:
             key = sticker.custom_emoji_id
             if key not in missing or key in self.items:
                 continue
-            self.stage = "скачивание или конвертация"
-            image = await self.image(bot, sticker)
+            image = await self.image(bot, sticker, failures)
             if image:
                 self.stage = "загрузка в Discord"
                 emoji = await bridge.discord.create_application_emoji(name="tg_" + key, image=image)
                 self.items[key] = str(emoji)
-            else:
-                failures += 1
         if failures:
-            self.stage = f"не удалось скачать или преобразовать: {failures}"
+            self.stage = ", ".join(f"{cause} ×{count}" for cause, count in failures.most_common(3))
+            log.warning("Ошибки при обработке эмодзи: %s", self.stage)
         elif len(stickers) < len(missing):
             self.stage = "Telegram вернул не все стикеры"
         else:
