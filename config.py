@@ -108,7 +108,7 @@ class Config:
     banned_users: list = field(default_factory=list)
     max_file_size: int = 0
     album_timeout: float = 1.0
-    rate_limit_count: int = 10
+    rate_limit_count: int = 60
     rate_limit_window: float = 60.0
     use_webhook: bool = False
     two_way: bool = False
@@ -186,7 +186,7 @@ def load_config():
         banned_users=_int_list("BANNED_USERS"),
         max_file_size=_int("MAX_FILE_SIZE_MB", 0) * 1024 * 1024,
         album_timeout=_float("ALBUM_TIMEOUT", 1.0),
-        rate_limit_count=_int("RATE_LIMIT_COUNT", 10),
+        rate_limit_count=_int("RATE_LIMIT_COUNT", 60),
         rate_limit_window=_float("RATE_LIMIT_WINDOW", 60.0),
         use_webhook=_bool("USE_WEBHOOK", False),
         two_way=_bool("TWO_WAY", False),

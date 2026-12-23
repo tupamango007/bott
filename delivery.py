@@ -33,7 +33,9 @@ def retry_delay(error, attempt):
 
 
 class DeliveryQueue:
-    def __init__(self, state, capacity=100, on_failure=None):
+    def __init__(self, state, capacity=100, on_failure=None, ready=None):
+        self.ready = ready
+        self.waiting = []
         self.on_failure = on_failure
         self.state = state
         self.jobs = asyncio.Queue(maxsize=capacity)
@@ -128,10 +130,35 @@ class DeliveryQueue:
                 log.info("completed id=%s attempts=%d", job_id, attempt + 1)
                 return
 
+    @property
+    def depth(self):
+        return len(self.waiting) + self.jobs.qsize()
+
+    async def next_job(self):
+        # Отложенные задания остаются в outbox и учитываются в jobs.join().
+        while True:
+            if not self.waiting:
+                self.waiting.append(await self.jobs.get())
+            while self.state.paused:
+                await asyncio.sleep(0.5)
+            for i, job in enumerate(self.waiting):
+                record = job[3]
+                if record and record["kind"] == "edit":
+                    msg = record["messages"][0]
+                    key = ("tg", msg.get("chat", {}).get("id"), msg.get("message_id"))
+                    if key in self.pending:
+                        continue
+                if not self.ready or self.ready(record):
+                    return self.waiting.pop(i)
+            try:
+                self.waiting.append(await asyncio.wait_for(self.jobs.get(), 0.25))
+            except asyncio.TimeoutError:
+                pass
+
     async def run(self):
         try:
             while True:
-                keys, handler, payload, self.active = await self.jobs.get()
+                keys, handler, payload, self.active = await self.next_job()
                 try:
                     async with self.space:
                         self.space.notify_all()
@@ -152,5 +179,5 @@ class DeliveryQueue:
             async with self.space:
                 self.closed = True
                 self.space.notify_all()
-            if self.jobs.qsize():
-                log.warning("При остановке в очереди осталось заданий: %d", self.jobs.qsize())
+            if self.depth:
+                log.warning("При остановке в очереди осталось заданий: %d", self.depth)

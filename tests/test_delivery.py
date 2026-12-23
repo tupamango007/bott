@@ -61,7 +61,6 @@ def test_album_and_edits(tmp_path):
     async def scenario():
         b = bridge(tmp_path)
         b.accepts = lambda msg: True
-        b.check_rate = AsyncMock(return_value=True)
         b.blocked_reason = lambda msg: None
         calls = []
 
@@ -112,7 +111,6 @@ def test_partial_delivery_keeps_first_link(tmp_path):
     async def scenario():
         b = bridge(tmp_path)
         b.accepts = lambda msg: True
-        b.check_rate = AsyncMock(return_value=True)
         b.blocked_reason = lambda msg: None
         b.collect_files = AsyncMock(return_value=([], []))
         b.reference_for = b.webhook_username = lambda msg: None
@@ -129,7 +127,6 @@ def test_partial_delivery_keeps_first_link(tmp_path):
         assert b.state.stats["errors"] == 1
         await b.on_tg_message(update, None)
         assert b.state.stats["duplicates"] == 2
-        b.check_rate.assert_awaited_once()
 
     asyncio.run(scenario())
 
@@ -243,5 +240,44 @@ def test_discord_status_codes_and_partial_retry(tmp_path, monkeypatch):
         assert send.await_args_list[1] == send.await_args_list[2]
         assert b.state.stats["retries"] == 1
         assert not bridge(tmp_path).state.outbox
+
+    asyncio.run(scenario())
+
+
+def test_flood_queue_and_admin_bypass(tmp_path):
+    async def scenario():
+        b = bridge(tmp_path)
+        assert b.rate.count == 60
+        b.rate.count = 1
+        b.cfg.admin_ids = [7]
+        sent = []
+
+        async def send(mid):
+            sent.append(mid)
+            if mid == 5:
+                assert b.state.stats["rate_limited"] == 1
+                b.rate.window = 0.001
+
+        for mid, sender in enumerate([1, 1, 7, 7, 2], 1):
+            record = {"kind": "forward", "messages": [{"from": {"id": sender}}]}
+            await b.delivery.submit([("tg", 1, mid)], send, mid, record=record)
+        await drain(b.delivery)
+        assert sent == [1, 3, 4, 5, 2]
+        assert not b.state.outbox
+
+    asyncio.run(scenario())
+
+
+def test_flood_panel_persistence(tmp_path):
+    from admin import Panel, FloodModal
+
+    async def scenario():
+        b = bridge(tmp_path)
+        panel = Panel(b, 1)
+        panel.interaction_check = AsyncMock(return_value=True)
+        modal = FloodModal(panel)
+        modal.limit._value = "0"
+        await modal.on_submit(Obj(user=Obj(id=1), response=AsyncMock()))
+        assert b.rate.count == bridge(tmp_path).rate.count == 0
 
     asyncio.run(scenario())

@@ -179,27 +179,18 @@ class RateLimiter:
         self.count = count
         self.window = window
         self.hits = collections.defaultdict(collections.deque)
-        self.warned = {}
 
     def allow(self, key):
-        if self.count <= 0:
+        if self.count <= 0 or self.window <= 0:
             return True
         now = time.monotonic()
         q = self.hits[key]
-        while q and now - q[0] > self.window:
+        while q and now - q[0] >= self.window:
             q.popleft()
         if len(q) >= self.count:
             return False
         q.append(now)
         return True
-
-    def should_warn(self, key):
-        """Предупреждаем пользователя не чаще раза за окно."""
-        now = time.monotonic()
-        if now - self.warned.get(key, -self.window - 1) > self.window:
-            self.warned[key] = now
-            return True
-        return False
 
 
 class Bridge:
@@ -209,13 +200,14 @@ class Bridge:
                                 banned=cfg.banned_users, ignore_words=cfg.ignore_words)
         self.emoji_cache = EmojiCache()
         self.controls = Controls(cfg, self.state)
-        self.delivery = DeliveryQueue(self.state, on_failure=self.delivery_failed)
-        self.rate = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window)
+        self.delivery = DeliveryQueue(self.state, on_failure=self.delivery_failed,
+                                      ready=self.check_rate)
+        self.rate = RateLimiter(self.state.settings.get("rate_limit_count", cfg.rate_limit_count),
+                                cfg.rate_limit_window)
         self.started_at = time.time()
         self.telegram_ready = False
         self.tg_app = None
         self.albums = {}            # media_group_id -> {"msgs": [...], "task": Task}
-        self.dropped_albums = set()
         self.webhooks = {}          # channel_id -> Webhook | None
         self.tasks = set()
         self.discord = DiscordBot(self)
@@ -373,16 +365,17 @@ class Bridge:
             return "запрещённый домен"
         return None
 
-    async def check_rate(self, msg):
-        sender_id, _, _ = sender_of(msg)
-        if self.rate.allow(sender_id):
+    def check_rate(self, record):
+        if not record or record["kind"] != "forward" or not record.get("messages"):
             return True
-        self.state.inc("rate_limited")
-        if msg.chat.type == ChatType.PRIVATE and self.rate.should_warn(sender_id):
-            try:
-                await msg.reply_text("⏳ Слишком много сообщений, подождите немного.")
-            except TelegramError:
-                pass
+        msg = record["messages"][0]
+        sender = msg.get("sender_chat") or msg.get("from") or {}
+        sender_id = sender.get("id")
+        if sender_id in self.cfg.admin_ids or self.rate.allow(sender_id):
+            return True
+        if not record.get("delayed"):
+            record["delayed"] = True
+            self.state.inc("rate_limited")
         return False
 
     def webhook_username(self, msg, style):
@@ -608,8 +601,6 @@ class Bridge:
             await self.queue_album(msg)
             return
 
-        if not await self.check_rate(msg):
-            return
         reason = self.blocked_reason(msg)
         if reason:
             log.info("Игнорируем сообщение от %s: %s", sender_of(msg)[0], reason)
@@ -619,14 +610,8 @@ class Bridge:
 
     async def queue_album(self, msg):
         gid = (msg.chat.id, msg.media_group_id)
-        if gid in self.dropped_albums:
-            return
         entry = self.albums.get(gid)
         if entry is None:
-            if not await self.check_rate(msg):
-                self.dropped_albums.add(gid)
-                asyncio.get_running_loop().call_later(60, self.dropped_albums.discard, gid)
-                return
             entry = self.albums[gid] = {"msgs": {}, "task": None}
         if msg.message_id in entry["msgs"]:
             self.state.inc("duplicates")
@@ -883,13 +868,13 @@ class Bridge:
             ("Переслано файлов", s["files_processed"]),
             ("Пропущено файлов", s["files_skipped"]),
             ("Заблокировано фильтрами", s["blocked"]),
-            ("Отсечено антифлудом", s["rate_limited"]),
+            ("Отложено антифлудом", s["rate_limited"]),
             ("Синхронизировано правок", s["edits_synced"]),
             ("Ответов Discord → Telegram", s["discord_to_telegram"]),
             ("Пропущено повторов", s.get("duplicates", 0)),
             ("Реакций", s.get("reactions", 0)),
             ("Повторных попыток", s.get("retries", 0)),
-            ("В очереди", self.delivery.jobs.qsize()),
+            ("В очереди", self.delivery.depth),
             ("Ошибок", s["errors"]),
         ]
 

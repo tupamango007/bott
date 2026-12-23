@@ -151,6 +151,10 @@ class Panel(discord.ui.View):
         self.sync_labels()
         await interaction.response.edit_message(content=notice, embed=card(self.bridge, page), view=self)
 
+    @discord.ui.button(label="Антифлуд", row=2)
+    async def flood(self, interaction, button):
+        await interaction.response.send_modal(FloodModal(self))
+
     @discord.ui.button(label="Обзор", style=discord.ButtonStyle.primary)
     async def overview(self, interaction, button):
         await self.show(interaction, "Панель управления")
@@ -188,6 +192,31 @@ class Panel(discord.ui.View):
     @discord.ui.button(row=1)
     async def reactions(self, interaction, button):
         await self.show(interaction, "Настройки", self.bridge.controls.toggle("reactions", self.owner))
+
+
+class FloodModal(discord.ui.Modal, title="Антифлуд Telegram"):
+    limit = discord.ui.TextInput(label="Сообщений (0 — отключить)", max_length=6)
+
+    def __init__(self, panel):
+        super().__init__(timeout=300)
+        self.panel = panel
+        rate = panel.bridge.rate
+        self.title = f"Антифлуд Telegram за {rate.window:g} с"
+        self.limit.default = str(rate.count)
+
+    async def on_submit(self, interaction):
+        if not await self.panel.interaction_check(interaction):
+            return
+        if not self.limit.value.isdecimal():
+            await interaction.response.send_message("Введите целое число от 0 до 999999.", ephemeral=True)
+            return
+        bridge = self.panel.bridge
+        count = int(self.limit.value)
+        bridge.rate.count = count
+        bridge.state.settings["rate_limit_count"] = count
+        result = bridge.controls.save(interaction.user.id, f"rate_limit_count={count}")
+        value = f"{count} за {bridge.rate.window:g} с" if count else "выключен"
+        await interaction.response.send_message(f"Антифлуд {value}. {result}", ephemeral=True)
 
 
 class StyleModal(discord.ui.Modal, title="Шаблон и цвет Embed"):
